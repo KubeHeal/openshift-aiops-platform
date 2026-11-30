@@ -6,8 +6,9 @@ metadata:
     app.kubernetes.io/component: rbac
     app.kubernetes.io/name: self-healing-platform
   annotations:
-    # Sync wave - must be created before noobaa-credentials-init job (wave -5)
-    argocd.argoproj.io/sync-wave: "-6"
+    # Sync wave - must be created before noobaa-credentials-init job (wave -7)
+    # Issue #80: Fixed sync wave ordering - Role must exist before Job runs
+    argocd.argoproj.io/sync-wave: "-8"
 rules:
 # Core API resources
 - apiGroups: [""]
@@ -82,8 +83,9 @@ metadata:
     app.kubernetes.io/component: rbac
     app.kubernetes.io/name: self-healing-platform
   annotations:
-    # Sync wave - must be created before noobaa-credentials-init job (wave -5)
-    argocd.argoproj.io/sync-wave: "-6"
+    # Sync wave - must be created before noobaa-credentials-init job (wave -7)
+    # Issue #80: Fixed sync wave ordering - SA must exist before Job runs
+    argocd.argoproj.io/sync-wave: "-8"
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
@@ -93,12 +95,13 @@ metadata:
     app.kubernetes.io/component: rbac
     app.kubernetes.io/name: self-healing-platform
   annotations:
-    # Sync wave - must be created before noobaa-credentials-init job (wave -5)
-    argocd.argoproj.io/sync-wave: "-6"
+    # Sync wave - must be created before noobaa-credentials-init job (wave -7)
+    # Issue #80: Fixed sync wave ordering - RoleBinding must exist before Job runs
+    argocd.argoproj.io/sync-wave: "-8"
 subjects:
 - kind: ServiceAccount
   name: self-healing-operator
-  namespace: self-healing-platform
+  namespace: {{ .Release.Namespace }}
 roleRef:
   kind: Role
   name: self-healing-operator
@@ -136,12 +139,12 @@ Apply manually if needed:
 {{- if not .Values.rbac.clusterScoped.enabled }}
 ---
 {{- end }}
-# Role for RHODS workbench to access cluster resources for data collection
+# Role for OpenShift AI workbench to access cluster resources for data collection
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
   name: self-healing-workbench
-  namespace: self-healing-platform
+  namespace: {{ .Release.Namespace }}
   labels:
     app.kubernetes.io/component: rbac
     app.kubernetes.io/name: self-healing-platform
@@ -179,19 +182,19 @@ rules:
   resources: ["notebooks"]
   verbs: ["get", "list", "watch"]
 ---
-# RoleBinding for RHODS workbench
+# RoleBinding for OpenShift AI workbench
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
   name: self-healing-workbench
-  namespace: self-healing-platform
+  namespace: {{ .Release.Namespace }}
   labels:
     app.kubernetes.io/component: rbac
     app.kubernetes.io/name: self-healing-platform
 subjects:
 - kind: ServiceAccount
   name: self-healing-workbench
-  namespace: self-healing-platform
+  namespace: {{ .Release.Namespace }}
 roleRef:
   kind: Role
   name: self-healing-workbench
@@ -242,7 +245,7 @@ metadata:
 subjects:
 - kind: ServiceAccount
   name: self-healing-workbench
-  namespace: self-healing-platform
+  namespace: {{ .Release.Namespace }}
 roleRef:
   kind: Role
   name: self-healing-workbench-monitoring
@@ -279,7 +282,7 @@ metadata:
 subjects:
 - kind: ServiceAccount
   name: self-healing-workbench
-  namespace: self-healing-platform
+  namespace: {{ .Release.Namespace }}
 roleRef:
   kind: Role
   name: self-healing-workbench-default
@@ -320,7 +323,7 @@ metadata:
 subjects:
 - kind: ServiceAccount
   name: self-healing-workbench
-  namespace: self-healing-platform
+  namespace: {{ .Release.Namespace }}
 roleRef:
   kind: ClusterRole
   name: self-healing-workbench-cluster
@@ -337,7 +340,26 @@ metadata:
 subjects:
 - kind: ServiceAccount
   name: self-healing-workbench
-  namespace: self-healing-platform
+  namespace: {{ .Release.Namespace }}
+roleRef:
+  kind: ClusterRole
+  name: cluster-monitoring-view
+  apiGroup: rbac.authorization.k8s.io
+---
+# ClusterRoleBinding for coordination engine to access Prometheus metrics
+# Issue #73: Coordination engine blocked - missing ClusterRoleBinding for Prometheus access
+# The coordination engine needs to query Prometheus metrics for anomaly detection
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: self-healing-operator-prometheus
+  labels:
+    app.kubernetes.io/component: rbac
+    app.kubernetes.io/name: self-healing-platform
+subjects:
+- kind: ServiceAccount
+  name: self-healing-operator
+  namespace: {{ .Release.Namespace }}
 roleRef:
   kind: ClusterRole
   name: cluster-monitoring-view

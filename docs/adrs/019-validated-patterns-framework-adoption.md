@@ -1,7 +1,16 @@
 # ADR-019: Validated Patterns Framework Adoption
 
+**Status:** ACCEPTED
+
 ## Status
-**ACCEPTED** - 2025-10-16
+accepted - 2025-10-16
+
+## Implementation Status
+**Status:** implemented
+**Verification Date:** 2026-03-03
+**Implementation Score:** 10.0/10
+**Verified On:** SNO + HA clusters
+**Evidence:** Patterns Operator 0.0.65, GitOps 1.19.1 deployed. Pattern CR created and reconciling on both clusters. ArgoCD applications synced. Multi-source Helm support validated.
 
 ## Context
 
@@ -35,7 +44,7 @@ We will **adopt the Validated Patterns OpenShift Framework** as the primary depl
 
 The framework uses 9 production-ready Ansible roles (8 from validated-patterns-ansible-toolkit + 1 custom):
 
-1. **validated_patterns_prerequisites** - Cluster validation (OpenShift version, operators, resources, RBAC, storage, network)
+1. **validated_patterns_prerequisites** - Cluster validation (OpenShift version, operators, resources, RBAC, storage, network). Auto-installs OpenShift GitOps operator if missing (controlled by `validated_patterns_auto_install_gitops` variable).
 2. **validated_patterns_common** - Helm/GitOps infrastructure (Helm install, ArgoCD, clustergroup chart)
 3. **validated_patterns_operator** - Simplified end-user deployment via VP Operator
 4. **validated_patterns_deploy** - Application deployment via ArgoCD and BuildConfigs

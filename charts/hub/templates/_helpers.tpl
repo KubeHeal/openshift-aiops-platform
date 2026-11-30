@@ -194,3 +194,58 @@ Usage: {{- include "self-healing-platform.ifEnabled" (dict "enabled" .Values.fea
 {{ .content }}
 {{- end }}
 {{- end }}
+
+{{/*
+Default image tag for MCP server.
+Uses the explicit tag from values if set, otherwise falls back to "1.2.0".
+The MCP server uses semver tags (1.2.0, latest) not OCP-versioned tags.
+*/}}
+{{- define "self-healing-platform.imageTag" -}}
+{{- "1.2.0" }}
+{{- end }}
+
+{{/*
+Default image tag for coordination engine.
+Uses the explicit tag from values if set, otherwise "ocp-<version>-latest".
+The CE uses OCP-versioned tags (ocp-4.22-latest).
+*/}}
+{{- define "self-healing-platform.ocpImageTag" -}}
+{{- $version := .Values.cluster.version | default "4.22" }}
+{{- printf "ocp-%s-latest" $version }}
+{{- end }}
+
+{{/*
+RHOAI dashboard route name
+Returns the route hostname prefix based on RHOAI version:
+  - RHOAI 3.x (OCP 4.20+): "data-science-gateway"
+  - RHOAI 2.x (legacy):     "rhods-dashboard-redhat-ods-applications"
+Can be overridden explicitly via workbench.dashboardRoute.
+*/}}
+{{- define "self-healing-platform.dashboardRoute" -}}
+{{- if ((.Values.workbench).dashboardRoute | default "") }}
+{{- .Values.workbench.dashboardRoute }}
+{{- else }}
+{{- $version := .Values.cluster.version | default "4.22" }}
+{{- if semverCompare ">=4.20" $version }}
+{{- "data-science-gateway" }}
+{{- else }}
+{{- "rhods-dashboard-redhat-ods-applications" }}
+{{- end }}
+{{- end }}
+{{- end }}
+
+{{/*
+RHOAI dashboard host (FQDN)
+Combines the dashboard route name with the cluster apps domain.
+global.clusterDomain is the OpenShift baseDomain (e.g. "ocp.example.com"),
+auto-populated by the Validated Patterns operator. Routes use "apps.<baseDomain>".
+*/}}
+{{- define "self-healing-platform.dashboardHost" -}}
+{{- $route := include "self-healing-platform.dashboardRoute" . }}
+{{- $domain := .Values.global.clusterDomain | default "" }}
+{{- if $domain }}
+{{- printf "%s.apps.%s" $route $domain }}
+{{- else }}
+{{- $route }}
+{{- end }}
+{{- end }}

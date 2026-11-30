@@ -1,8 +1,24 @@
 # ADR-001: OpenShift 4.18+ as Foundation Platform
 
+**Status:** ACCEPTED
+
+> **📌 VERSION UPDATE** (2026-09-30): While this ADR originally targeted OpenShift 4.18+, the supported window is now:
+> - **Supported**: OpenShift **4.20, 4.21, 4.22** (rolling 3-version window)
+> - **Recommended**: OpenShift **4.22** (current release, ROSA primary target)
+> - **Dropped**: OpenShift 4.18, 4.19 (no longer in support window)
+>
+> See [operator-versions.md](../reference/operator-versions.md) for current version requirements.
+
 ## Status
 
-Accepted
+accepted
+
+## Implementation Status
+**Status:** implemented
+**Verification Date:** 2026-01-25
+**Implementation Score:** 10.0/10
+**Verified On:** SNO + HA clusters
+**Evidence:** OpenShift 4.18.21 deployed and operational. Platform selection validated across both topologies (historical validation on 4.18; platform now supports 4.19-4.21).
 
 ## Context
 

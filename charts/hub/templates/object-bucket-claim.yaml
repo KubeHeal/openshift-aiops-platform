@@ -1,4 +1,5 @@
-{{- if .Values.objectStore.enabled }}
+{{- if and .Values.objectStore.enabled (eq (default "aws-s3" .Values.objectStore.backend) "noobaa") }}
+{{- if lookup "apiextensions.k8s.io/v1" "CustomResourceDefinition" "" "objectbucketclaims.objectbucket.io" }}
 ---
 # ObjectBucketClaim for Model Storage
 # Creates S3 bucket and credentials in OpenShift Data Foundation (NooBaa)
@@ -30,6 +31,10 @@ spec:
   # Use OpenShift Data Foundation (NooBaa) storage class
   storageClassName: openshift-storage.noobaa.io
 
+  # Specify BucketClass for PV-backed storage (required for SNO MCG-only NooBaa)
+  additionalConfig:
+    bucketclass: noobaa-pv-bucket-class
+
 ---
 # Note: After OBC is created, a secret named "model-storage-obc-secret" will be created
 # in the openshift-storage namespace with the following keys:
@@ -41,4 +46,5 @@ spec:
 # External Secrets Operator will read this secret and create model-storage-config
 # in the self-healing-platform namespace for use by applications.
 
+{{- end }}{{/* end CRD lookup */}}
 {{- end }}

@@ -125,18 +125,27 @@ spec:
 
         NAMESPACE="$(params.namespace)"
 
-        # Get ready InferenceServices
-        SERVICES=$(oc get inferenceservices -n "$NAMESPACE" \
-          -o jsonpath='{range .items[?(@.status.conditions[?(@.type=="Ready" && @.status=="True")])]}{.metadata.name}{"\n"}{end}')
+        # Get all InferenceServices and filter ready ones in the loop
+        ALL_SERVICES=$(oc get inferenceservices -n "$NAMESPACE" -o jsonpath='{.items[*].metadata.name}')
 
-        if [[ -z "$SERVICES" ]]; then
-          echo "⚠️  WARNING: No ready InferenceServices to test"
+        if [[ -z "$ALL_SERVICES" ]]; then
+          echo "WARNING: No InferenceServices to test"
           exit 0
         fi
 
-        for service in $SERVICES; do
-          # Get predictor URL (internal cluster service)
-          PREDICTOR_URL="http://${service}-predictor.${NAMESPACE}.svc.cluster.local:8080"
+        for service in $ALL_SERVICES; do
+          READY=$(oc get inferenceservice "$service" -n "$NAMESPACE" -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}')
+          if [[ "$READY" != "True" ]]; then
+            echo "WARNING: InferenceService $service is not Ready (status: $READY) — skipping inference test"
+            continue
+          fi
+
+          PREDICTOR_URL=$(oc get inferenceservice "$service" -n "$NAMESPACE" -o jsonpath='{.status.url}')
+
+          if [[ -z "$PREDICTOR_URL" ]]; then
+            echo "WARNING: InferenceService $service has no .status.url yet — skipping"
+            continue
+          fi
 
           echo "Testing inference endpoint: $PREDICTOR_URL"
 
@@ -150,9 +159,9 @@ spec:
             --fail 2>&1 || echo "FAILED")
 
           if [[ "$RESPONSE" == "FAILED" ]]; then
-            echo "⚠️  WARNING: Inference endpoint test failed for $service"
+            echo "WARNING: Inference endpoint test failed for $service"
           else
-            echo "✅ PASS: Inference endpoint responding for $service"
+            echo "PASS: Inference endpoint responding for $service"
           fi
         done
 

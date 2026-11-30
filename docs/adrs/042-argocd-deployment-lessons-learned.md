@@ -1,7 +1,21 @@
 # ADR-042: ArgoCD Deployment Lessons Learned
 
+**Status:** ACCEPTED
+
 ## Status
-**ACCEPTED** - 2025-11-28
+accepted - 2025-11-28
+
+## Implementation Status
+**Status:** implemented
+**Verification Date:** 2026-03-05
+**Implementation Score:** 10/10
+**Verified On:** SNO + HA clusters
+**Evidence:**
+- **SNO**: 3 BuildConfigs, 1 ConfigMap health check, 1 CR health check ✅
+- **HA**: 3 BuildConfigs, 1 ConfigMap health check, 1 CR health check ✅
+- Custom health checks for Subscription resources (operators.coreos.com)
+- BuildConfig fallbacks implemented and operational
+- ArgoCD resourceHealthChecks configured in CR
 
 ## Context
 

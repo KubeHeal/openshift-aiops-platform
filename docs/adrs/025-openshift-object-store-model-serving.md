@@ -1,10 +1,17 @@
 # ADR-025: OpenShift Object Store for Model Serving
 
-**Status**: PROPOSED
+**Status**: Accepted
 **Date**: 2025-10-19
 **Renumbered From**: Originally ADR-020 (renumbered 2025-11-19 to resolve duplicate)
 **Deciders**: Architecture Team
 **Affects**: Model Serving, KServe, Storage, Helm Charts
+
+## Implementation Status
+**Status:** implemented
+**Verification Date:** 2026-01-25
+**Implementation Score:** 9.0/10
+**Verified On:** SNO + HA clusters
+**Evidence:** NooBaa S3 deployed (Ready), endpoints configured, 4 NooBaa pods running, ObjectBucketClaim created.
 
 ## Context
 

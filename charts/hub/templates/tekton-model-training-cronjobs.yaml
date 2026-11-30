@@ -1,4 +1,5 @@
 {{- if and .Values.tekton .Values.tekton.enabled .Values.tekton.modelTraining .Values.tekton.modelTraining.enabled }}
+{{- if lookup "apiextensions.k8s.io/v1" "CustomResourceDefinition" "" "pipelines.tekton.dev" }}
 ---
 # CronJob: Weekly Anomaly Detector Training
 # Implements ADR-053: Scheduled model retraining via Tekton
@@ -44,8 +45,8 @@ spec:
                   echo "Time: $(date)"
                   echo "=========================================="
 
-                  cat <<EOF | oc apply -f -
-                  apiVersion: tekton.dev/v1beta1
+                  cat <<EOF | oc create -f -
+                  apiVersion: tekton.dev/v1
                   kind: PipelineRun
                   metadata:
                     generateName: train-anomaly-detector-
@@ -56,6 +57,15 @@ spec:
                   spec:
                     pipelineRef:
                       name: model-training-pipeline
+                    taskRunTemplate:
+                      podTemplate:
+                        affinity:
+                          podAffinity:
+                            requiredDuringSchedulingIgnoredDuringExecution:
+                              - labelSelector:
+                                  matchLabels:
+                                    app: self-healing-workbench
+                                topologyKey: kubernetes.io/hostname
                     params:
                       - name: model-name
                         value: "anomaly-detector"
@@ -70,9 +80,9 @@ spec:
                       - name: health-check-enabled
                         value: "{{ .Values.tekton.modelTraining.healthCheckEnabled | default "true" }}"
                       - name: git-url
-                        value: "{{ .Values.global.git.repoURL }}"
+                        value: "{{ .Values.global.repoURL | default .Values.global.git.repoURL }}"
                       - name: git-ref
-                        value: "{{ .Values.global.git.revision | default "main" }}"
+                        value: "{{ .Values.global.targetRevision | default .Values.global.git.revision | default "main" }}"
                     timeout: 30m
                   EOF
 
@@ -90,7 +100,7 @@ spec:
 # Implements ADR-053: Scheduled model retraining via Tekton
 #
 # Schedule: Every Sunday at 3:00 AM UTC (1 hour after anomaly-detector)
-# Triggers: model-training-pipeline for predictive-analytics
+# Triggers: model-training-pipeline-gpu for predictive-analytics
 apiVersion: batch/v1
 kind: CronJob
 metadata:
@@ -130,8 +140,8 @@ spec:
                   echo "Time: $(date)"
                   echo "=========================================="
 
-                  cat <<EOF | oc apply -f -
-                  apiVersion: tekton.dev/v1beta1
+                  cat <<EOF | oc create -f -
+                  apiVersion: tekton.dev/v1
                   kind: PipelineRun
                   metadata:
                     generateName: train-predictive-analytics-
@@ -141,7 +151,16 @@ spec:
                       triggered-by: cronjob
                   spec:
                     pipelineRef:
-                      name: model-training-pipeline
+                      name: model-training-pipeline-gpu
+                    taskRunTemplate:
+                      podTemplate:
+                        affinity:
+                          podAffinity:
+                            requiredDuringSchedulingIgnoredDuringExecution:
+                              - labelSelector:
+                                  matchLabels:
+                                    app: self-healing-workbench
+                                topologyKey: kubernetes.io/hostname
                     params:
                       - name: model-name
                         value: "predictive-analytics"
@@ -156,9 +175,9 @@ spec:
                       - name: health-check-enabled
                         value: "{{ .Values.tekton.modelTraining.healthCheckEnabled | default "true" }}"
                       - name: git-url
-                        value: "{{ .Values.global.git.repoURL }}"
+                        value: "{{ .Values.global.repoURL | default .Values.global.git.repoURL }}"
                       - name: git-ref
-                        value: "{{ .Values.global.git.revision | default "main" }}"
+                        value: "{{ .Values.global.targetRevision | default .Values.global.git.revision | default "main" }}"
                     timeout: 45m
                   EOF
 
@@ -249,4 +268,5 @@ subjects:
     namespace: {{ .Values.main.namespace }}
 {{- end }}
 
+{{- end }}{{/* end CRD lookup */}}
 {{- end }}

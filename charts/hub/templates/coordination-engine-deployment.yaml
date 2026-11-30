@@ -30,7 +30,7 @@ spec:
       initContainers:
       # Wait for Prometheus to be available before starting
       - name: wait-for-prometheus
-        image: {{ .Values.coordinationEngine.image.repository | default "quay.io/takinosh/openshift-coordination-engine" }}:{{ .Values.coordinationEngine.image.tag | default "ocp-4.18-latest" }}
+        image: {{ .Values.coordinationEngine.image.repository | default "quay.io/takinosh/openshift-coordination-engine" }}:{{ .Values.coordinationEngine.image.tag | default (include "self-healing-platform.ocpImageTag" $) }}
         command:
         - sh
         - -c
@@ -47,28 +47,9 @@ spec:
             drop:
             - ALL
           runAsNonRoot: true
-      # Wait for ArgoCD to be available before starting
-      - name: wait-for-argocd
-        image: {{ .Values.coordinationEngine.image.repository | default "quay.io/takinosh/openshift-coordination-engine" }}:{{ .Values.coordinationEngine.image.tag | default "ocp-4.18-latest" }}
-        command:
-        - sh
-        - -c
-        - |
-          echo "Waiting for ArgoCD service to be available..."
-          until curl -k -sf https://openshift-gitops-server.openshift-gitops.svc:443/healthz >/dev/null 2>&1; do
-            echo "ArgoCD not ready yet, retrying in 10s..."
-            sleep 10
-          done
-          echo "ArgoCD is ready!"
-        securityContext:
-          allowPrivilegeEscalation: false
-          capabilities:
-            drop:
-            - ALL
-          runAsNonRoot: true
       containers:
       - name: coordination-engine
-        image: {{ .Values.coordinationEngine.image.repository | default "quay.io/takinosh/openshift-coordination-engine" }}:{{ .Values.coordinationEngine.image.tag | default "ocp-4.18-latest" }}
+        image: {{ .Values.coordinationEngine.image.repository | default "quay.io/takinosh/openshift-coordination-engine" }}:{{ .Values.coordinationEngine.image.tag | default (include "self-healing-platform.ocpImageTag" $) }}
         imagePullPolicy: {{ .Values.coordinationEngine.image.pullPolicy | default "Always" }}
         ports:
         - name: http
@@ -110,7 +91,7 @@ spec:
         {{- end }}
         {{- if .Values.coordinationEngine.argocd.enabled }}
         - name: ARGOCD_API_URL
-          value: {{ .Values.coordinationEngine.argocd.url | default "https://openshift-gitops-server.openshift-gitops.svc:443" | quote }}
+          value: {{ .Values.coordinationEngine.argocd.url | default (printf "https://hub-gitops-server.%s-hub.svc:443" .Values.main.namespace) | quote }}
         {{- end }}
         {{- /* Feature Engineering Configuration (Issue #54) */}}
         {{- /* Guide: https://github.com/KubeHeal/openshift-coordination-engine/blob/main/docs/FEATURE-ENGINEERING-GUIDE.md */}}
@@ -124,6 +105,28 @@ spec:
         - name: FEATURE_ENGINEERING_EXPECTED_COUNT
           value: {{ .Values.coordinationEngine.featureEngineering.expectedFeatureCount | quote }}
         {{- end }}
+        {{- end }}
+        {{- /* Alert Webhook Sinks (coordination-engine v1.2.0) */}}
+        {{- if .Values.coordinationEngine.alertWebhooks }}
+        {{- if .Values.coordinationEngine.alertWebhooks.slackWebhookUrl }}
+        - name: KUBEHEAL_SLACK_WEBHOOK_URL
+          value: {{ .Values.coordinationEngine.alertWebhooks.slackWebhookUrl | quote }}
+        {{- end }}
+        {{- if .Values.coordinationEngine.alertWebhooks.pagerdutyRoutingKey }}
+        - name: KUBEHEAL_PAGERDUTY_ROUTING_KEY
+          value: {{ .Values.coordinationEngine.alertWebhooks.pagerdutyRoutingKey | quote }}
+        {{- end }}
+        {{- if .Values.coordinationEngine.alertWebhooks.alertmanagerUrl }}
+        - name: KUBEHEAL_ALERTMANAGER_URL
+          value: {{ .Values.coordinationEngine.alertWebhooks.alertmanagerUrl | quote }}
+        {{- end }}
+        {{- end }}
+        {{- /* OOM Remediation Configuration (coordination-engine v1.2.0) */}}
+        {{- if .Values.coordinationEngine.oomRemediation }}
+        - name: OOM_MEMORY_MULTIPLIER
+          value: {{ .Values.coordinationEngine.oomRemediation.memoryMultiplier | default "2.5" | quote }}
+        - name: OOM_MEMORY_MAX_LIMIT
+          value: {{ .Values.coordinationEngine.oomRemediation.memoryMaxLimit | default "2Gi" | quote }}
         {{- end }}
         resources:
           requests:
@@ -164,6 +167,16 @@ spec:
           readOnlyRootFilesystem: true
           runAsNonRoot: true
           # Let OpenShift assign UID from allowed range
+        volumeMounts:
+        - name: incident-store
+          mountPath: /data/incidents
+        - name: tmp
+          mountPath: /tmp
+      volumes:
+      - name: incident-store
+        emptyDir: {}
+      - name: tmp
+        emptyDir: {}
 ---
 apiVersion: v1
 kind: Service

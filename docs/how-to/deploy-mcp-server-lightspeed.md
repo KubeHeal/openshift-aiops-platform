@@ -6,7 +6,7 @@ This guide provides quick deployment instructions for the Cluster Health MCP Ser
 
 ## Prerequisites
 
-- OpenShift 4.18+ cluster with admin access
+- OpenShift 4.20+ cluster with admin access
 - Self-healing platform deployed (`self-healing-platform` namespace exists)
 - OpenShift Lightspeed operator installed
 - MCP server image built (via BuildConfig)
@@ -97,7 +97,7 @@ Create an OLSConfig resource to integrate the MCP server with OpenShift Lightspe
 The OLSConfig supports multiple LLM providers. Choose the configuration that matches your provider:
 
 ```yaml
-apiVersion: ols.openshift.io/v1alpha1
+apiVersion: ols.openshift.io/v1
 kind: OLSConfig
 metadata:
   name: cluster  # MUST be 'cluster' (cluster-scoped singleton)

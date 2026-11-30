@@ -70,7 +70,6 @@ ansible/playbooks/*-artifact-*.json
 OPERATOR-FEEDBACK.md
 CREDENTIALS-SETUP.md
 CURSOR_COMMANDS.md
-CLAUDE.md
 FILES-COMPARISON.md
 
 # Additional developer artifacts (root directory cleanup)
@@ -86,6 +85,9 @@ github-issue-*.md
 validation-*.txt
 validation-*.log
 test-*.sh
+results/
+results/*.json
+docs/adrs/audit-reports/*.json
 
 # Downloaded binaries and archives
 *.tar.gz
@@ -118,13 +120,13 @@ context/_build/configs/ansible.cfg
 # ⚠️ SECURITY: Secret values files (contain credentials)
 values-secret.yaml
 values-secret*.yaml
+!values-secret*.example
 **/values-secret*.yaml
+!**/values-secret*.example
 values-credentials.yaml
 
-# ⚠️ SECURITY: User-specific configuration files (may contain cluster-specific settings)
-# These files should be customized per deployment and not shared
-# NOTE: values-hub.yaml is now committed to git (contains no secrets, needed by ArgoCD)
-# values-hub.yaml  ← REMOVED from .gitignore - now tracked in git
+# values-hub.yaml is tracked in git (required by ArgoCD/VP operator - contains no secrets)
+# values-global.yaml is NOT tracked (auto-populated by VP operator via --set parameters)
 values-global.yaml
 
 # ⚠️ SECURITY: Environment files with secrets
@@ -167,3 +169,11 @@ deploy-gitea.yaml
 # Ansible logs
 ansible-navigator.log
 docs/context/research/*.md
+
+# MkDocs build output
+site/
+
+# Repo Governor (local development governance)
+.claude/settings.local.json
+.claude/skills/repo-governor/
+.repo-governor/

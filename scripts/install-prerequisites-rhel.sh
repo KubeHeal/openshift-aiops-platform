@@ -14,7 +14,7 @@
 #   - System packages: podman, git, make, jq, python3-pip, development headers
 #   - Python packages: ansible-navigator, ansible-builder, kubernetes, openshift-client
 #   - Ansible collections: kubernetes.core, community.general, ansible.posix
-#   - CLI tools: oc, kubectl, helm, yq, tkn
+#   - CLI tools: oc, kubectl, helm, yq, tkn, rosa
 #
 # Requirements:
 #   - RHEL 9.x or RHEL 10.x
@@ -25,6 +25,9 @@
 
 set -euo pipefail
 
+# Ensure /usr/local/bin is in PATH (sudo secure_path may exclude it)
+export PATH="/usr/local/bin:$PATH"
+
 # Colors for output
 RED='\033[0;31m'
 GREEN='\033[0;32m'
@@ -33,7 +36,7 @@ BLUE='\033[0;34m'
 NC='\033[0m' # No Color
 
 # Versions (update as needed)
-OC_VERSION="${OC_VERSION:-4.18}"
+OC_VERSION="${OC_VERSION:-4.22}"
 HELM_VERSION="${HELM_VERSION:-v3.16.4}"
 YQ_VERSION="${YQ_VERSION:-v4.44.6}"
 TKN_VERSION="${TKN_VERSION:-0.38.1}"
@@ -270,7 +273,7 @@ install_oc_cli() {
     tar -xzf openshift-client.tar.gz
 
     sudo mv oc kubectl /usr/local/bin/
-    sudo chmod +x /usr/local/bin/oc /usr/local/bin/kubectl
+    sudo chmod 0755 /usr/local/bin/oc /usr/local/bin/kubectl
 
     cd - > /dev/null
     rm -rf "$tmp_dir"
@@ -294,11 +297,31 @@ install_helm() {
         fi
     fi
 
-    # Use official Helm install script
-    curl -fsSL https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3 | \
-        DESIRED_VERSION="$HELM_VERSION" bash
+    local arch
+    arch=$(uname -m)
+    case "$arch" in
+        x86_64) arch="amd64" ;;
+        aarch64) arch="arm64" ;;
+        *) log_error "Unsupported architecture: $arch"; exit 1 ;;
+    esac
 
-    log_success "Helm installed"
+    local tmp_dir
+    tmp_dir=$(mktemp -d)
+    cd "$tmp_dir"
+
+    local url="https://get.helm.sh/helm-${HELM_VERSION}-linux-${arch}.tar.gz"
+    log_info "Downloading from: $url"
+
+    curl -fsSL "$url" -o helm.tar.gz
+    tar -xzf helm.tar.gz
+
+    sudo mv "linux-${arch}/helm" /usr/local/bin/helm
+    sudo chmod 0755 /usr/local/bin/helm
+
+    cd - > /dev/null
+    rm -rf "$tmp_dir"
+
+    log_success "Helm installed to /usr/local/bin/"
     helm version --short
 }
 
@@ -329,7 +352,7 @@ install_yq() {
     log_info "Downloading from: $url"
 
     sudo curl -sSL "$url" -o /usr/local/bin/yq
-    sudo chmod +x /usr/local/bin/yq
+    sudo chmod 0755 /usr/local/bin/yq
 
     log_success "yq installed to /usr/local/bin/"
     yq --version
@@ -369,13 +392,48 @@ install_tkn() {
     tar -xzf tkn.tar.gz
 
     sudo mv tkn /usr/local/bin/
-    sudo chmod +x /usr/local/bin/tkn
+    sudo chmod 0755 /usr/local/bin/tkn
 
     cd - > /dev/null
     rm -rf "$tmp_dir"
 
     log_success "tkn installed to /usr/local/bin/"
     tkn version
+}
+
+install_rosa() {
+    log_info "Installing ROSA CLI..."
+
+    if check_command rosa; then
+        local current_version
+        current_version=$(rosa version 2>/dev/null | head -1 || echo "unknown")
+        log_info "rosa already installed (version: $current_version)"
+        read -p "Reinstall/upgrade? [y/N] " -n 1 -r
+        echo
+        if [[ ! $REPLY =~ ^[Yy]$ ]]; then
+            log_success "Keeping existing rosa installation"
+            return 0
+        fi
+    fi
+
+    local tmp_dir
+    tmp_dir=$(mktemp -d)
+    cd "$tmp_dir"
+
+    local url="https://mirror.openshift.com/pub/openshift-v4/clients/rosa/latest/rosa-linux.tar.gz"
+    log_info "Downloading from: $url"
+
+    curl -sSL "$url" -o rosa.tar.gz
+    tar -xzf rosa.tar.gz
+
+    sudo mv rosa /usr/local/bin/
+    sudo chmod 0755 /usr/local/bin/rosa
+
+    cd - > /dev/null
+    rm -rf "$tmp_dir"
+
+    log_success "rosa installed to /usr/local/bin/"
+    rosa version
 }
 
 # =============================================================================
@@ -428,7 +486,7 @@ validate_installation() {
     echo
 
     local all_ok=true
-    local tools=("podman" "git" "make" "jq" "oc" "kubectl" "helm" "yq" "tkn")
+    local tools=("podman" "git" "make" "jq" "oc" "kubectl" "helm" "yq" "tkn" "rosa")
 
     printf "%-20s %-15s %-30s\n" "Tool" "Status" "Version"
     printf "%-20s %-15s %-30s\n" "----" "------" "-------"
@@ -446,6 +504,7 @@ validate_installation() {
                 helm)     version=$(helm version --short 2>/dev/null) ;;
                 yq)       version=$(yq --version 2>/dev/null) ;;
                 tkn)      version=$(tkn version 2>/dev/null | grep "Client" | head -1) ;;
+                rosa)     version=$(rosa version 2>/dev/null | head -1) ;;
                 *)        version="installed" ;;
             esac
             printf "%-20s ${GREEN}%-15s${NC} %-30s\n" "$tool" "✓ OK" "${version:0:40}"
@@ -539,6 +598,7 @@ main() {
     install_helm
     install_yq
     install_tkn
+    install_rosa
 
     # Shell configuration
     configure_shell

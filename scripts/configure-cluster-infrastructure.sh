@@ -3,12 +3,15 @@
 # configure-cluster-infrastructure.sh
 # =============================================================================
 # Configures OpenShift cluster infrastructure for the AI Ops Self-Healing Platform:
-# 1. Scales worker nodes (via MachineSet) to meet minimum requirements
-# 2. Installs OpenShift Data Foundation (ODF) operator
+# 1. Scales worker nodes (via MachineSet on IPI, or skips on ROSA)
+# 2. Installs OpenShift Data Foundation (ODF) operator (optional on ROSA with native S3)
 # 3. Creates StorageSystem and StorageCluster for persistent storage
 # 4. Validates storage classes are available
 #
-# This script works on AWS IPI-installed OpenShift clusters.
+# This script supports:
+# - ROSA Classic (HA and single-worker) -- primary deployment target
+# - AWS IPI-installed OpenShift clusters
+# - SNO (Single Node OpenShift)
 # It auto-detects cluster infrastructure and adapts accordingly.
 #
 # Usage:
@@ -17,14 +20,17 @@
 # Options:
 #   --min-workers N        Minimum number of worker nodes (default: 3)
 #   --enable-odf           Install and configure ODF (default: true)
-#   --skip-odf             Skip ODF installation
+#   --skip-odf             Skip ODF installation (recommended for ROSA with native S3)
+#   --skip-gpu             Skip NFD + GPU Operator installation
 #   --odf-storage-size     Size per OSD in Gi (default: 512Gi)
+#   --rosa                 Force ROSA mode (skip MachineSet scaling)
 #   --dry-run              Show what would be done without making changes
 #   --help                 Show this help message
 #
 # Prerequisites:
 #   - oc CLI installed and logged into cluster as cluster-admin
-#   - Cluster running on AWS (IPI installation)
+#   - For ROSA: rosa CLI for machine pool management (scaling done externally)
+#   - For IPI: Cluster running on AWS (IPI installation)
 #
 # =============================================================================
 
@@ -36,9 +42,45 @@ set -euo pipefail
 
 MIN_WORKERS="${MIN_WORKERS:-3}"
 ENABLE_ODF="${ENABLE_ODF:-true}"
+MCG_ONLY="${MCG_ONLY:-false}"
 ODF_STORAGE_SIZE="${ODF_STORAGE_SIZE:-512Gi}"
 DRY_RUN="${DRY_RUN:-false}"
-ODF_CHANNEL="${ODF_CHANNEL:-stable-4.18}"
+IS_ROSA="${IS_ROSA:-false}"
+SKIP_GPU="${SKIP_GPU:-false}"
+
+# Auto-detect cluster topology if not specified
+# Use ${VAR:-} to avoid 'unbound variable' error with set -u
+if [[ -z "${CLUSTER_TOPOLOGY:-}" ]]; then
+    SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+    CLUSTER_TOPOLOGY=$(${SCRIPT_DIR}/detect-cluster-topology.sh 2>/dev/null | tr '[:upper:]' '[:lower:]' || echo "ha")
+fi
+
+# Auto-detect ODF channel based on OpenShift version
+if [[ -z "${ODF_CHANNEL:-}" ]]; then
+    OCP_VERSION=$(oc version -o json 2>/dev/null | jq -r '.openshiftVersion // "4.20.0"' | cut -d. -f1-2)
+    ODF_CHANNEL="stable-${OCP_VERSION}"
+else
+    ODF_CHANNEL="${ODF_CHANNEL:-stable-4.20}"
+fi
+
+# Auto-detect ROSA if not explicitly set
+if [[ "$IS_ROSA" == "false" ]]; then
+    CV_CHANNEL=$(oc get clusterversion version -o jsonpath='{.spec.channel}' 2>/dev/null || echo "")
+    ROSA_ANNOTATIONS=$(oc get infrastructure cluster -o jsonpath='{.metadata.annotations}' 2>/dev/null || echo "")
+    CV_MANAGED_LABEL=$(oc get clusterversion version -o jsonpath='{.metadata.labels.hive\.openshift\.io/managed}' 2>/dev/null || echo "")
+    ROSA_BRAND=$(oc get configmap rosa-brand-logo -n openshift-config --no-headers 2>/dev/null && echo "found" || echo "")
+    if echo "$CV_CHANNEL" | grep -qi "rosa"; then
+        IS_ROSA=true
+    elif [[ "$CV_MANAGED_LABEL" == "true" ]]; then
+        IS_ROSA=true
+    elif [[ -n "$ROSA_BRAND" ]]; then
+        IS_ROSA=true
+    elif echo "$ROSA_ANNOTATIONS" | grep -qi "red-hat-managed\|rosa\|api\.openshift\.com"; then
+        IS_ROSA=true
+    elif oc get machinepool -A &>/dev/null 2>&1; then
+        IS_ROSA=true
+    fi
+fi
 
 # Colors for output
 RED='\033[0;31m'
@@ -98,12 +140,20 @@ parse_args() {
                 ENABLE_ODF="false"
                 shift
                 ;;
+            --skip-gpu)
+                SKIP_GPU="true"
+                shift
+                ;;
             --odf-storage-size)
                 ODF_STORAGE_SIZE="$2"
                 shift 2
                 ;;
             --dry-run)
                 DRY_RUN="true"
+                shift
+                ;;
+            --rosa)
+                IS_ROSA="true"
                 shift
                 ;;
             --help|-h)
@@ -156,18 +206,30 @@ check_prerequisites() {
     log_success "Cluster: $CLUSTER_NAME"
     log_success "Platform: $PLATFORM_TYPE"
     log_success "API URL: $API_URL"
+    log_info "Detected cluster topology: $CLUSTER_TOPOLOGY"
+    log_info "ODF Channel: $ODF_CHANNEL"
 
-    if [[ "$PLATFORM_TYPE" != "AWS" ]]; then
-        log_warn "This script is optimized for AWS. Platform detected: $PLATFORM_TYPE"
-        log_warn "MachineSet scaling may not work as expected on other platforms."
-        read -p "Continue anyway? [y/N] " -n 1 -r
-        echo
-        if [[ ! $REPLY =~ ^[Yy]$ ]]; then
-            exit 1
+    if [[ "$IS_ROSA" == "true" ]]; then
+        log_info "ROSA cluster detected"
+        log_info "MachineSet scaling will be skipped (use 'rosa create machinepool' for scaling)"
+        if [[ "$ENABLE_ODF" == "true" ]]; then
+            log_info "ODF will be installed (use --skip-odf if using native AWS S3)"
         fi
     fi
 
-    export CLUSTER_NAME PLATFORM_TYPE API_URL
+    if [[ "$CLUSTER_TOPOLOGY" == "sno" ]]; then
+        log_info "Single Node OpenShift (SNO) detected"
+        log_info "Will install MCG-only ODF (NooBaa S3 without Ceph)"
+        log_info "Skipping MachineSet scaling"
+        MCG_ONLY=true
+        export MIN_WORKERS=1
+    elif [[ "$PLATFORM_TYPE" != "AWS" ]]; then
+        log_warn "This script is optimized for AWS. Platform detected: $PLATFORM_TYPE"
+        log_warn "MachineSet scaling may not work as expected."
+        log_warn "Continuing with manual node scaling instructions..."
+    fi
+
+    export CLUSTER_NAME PLATFORM_TYPE API_URL CLUSTER_TOPOLOGY IS_ROSA
 }
 
 # =============================================================================
@@ -209,6 +271,26 @@ get_machineset_ready_replicas() {
 }
 
 scale_worker_nodes() {
+    if [[ "$CLUSTER_TOPOLOGY" == "sno" ]]; then
+        log_step "Skipping Worker Node Scaling (SNO Cluster)"
+        log_info "Single Node OpenShift does not support MachineSet scaling"
+        return 0
+    fi
+
+    if [[ "$IS_ROSA" == "true" ]]; then
+        log_step "Skipping Worker Node Scaling (ROSA Cluster)"
+        log_info "ROSA uses Machine Pools instead of MachineSets"
+        log_info "To add or scale worker nodes, use the rosa CLI:"
+        log_info "  rosa create machinepool --cluster=<name> --name=<pool> --instance-type=<type> --replicas=<n>"
+        log_info ""
+        log_info "For GPU workloads:"
+        log_info "  rosa create machinepool --cluster=<name> --name=gpu-workers \\"
+        log_info "    --instance-type=g5.2xlarge --replicas=1 \\"
+        log_info "    --labels='nvidia.com/gpu.present=true' \\"
+        log_info "    --taints='nvidia.com/gpu=True:NoSchedule'"
+        return 0
+    fi
+
     log_step "Scaling Worker Nodes"
 
     # Get all worker MachineSets
@@ -320,7 +402,11 @@ check_odf_installed() {
 }
 
 install_odf_operator() {
-    log_step "Installing OpenShift Data Foundation Operator"
+    if [[ "$MCG_ONLY" == "true" ]]; then
+        log_step "Installing OpenShift Data Foundation Operator (MCG-only for SNO)"
+    else
+        log_step "Installing OpenShift Data Foundation Operator"
+    fi
 
     if check_odf_installed; then
         log_success "ODF operator is already installed"
@@ -451,15 +537,17 @@ create_storage_cluster() {
     # Label nodes for storage
     label_storage_nodes
 
-    log_info "Creating StorageSystem..."
+    wait_for_storagecluster_crd
 
-    if [[ "$DRY_RUN" == "true" ]]; then
-        log_warn "[DRY RUN] Would create StorageSystem and StorageCluster"
-        return 0
-    fi
+    # Check if StorageSystem CRD exists (not available in ODF 4.20+)
+    if oc get crd storagesystems.odf.openshift.io &>/dev/null; then
+        log_info "Creating StorageSystem..."
 
-    # Create StorageSystem
-    cat <<EOF | oc apply -f -
+        if [[ "$DRY_RUN" == "true" ]]; then
+            log_warn "[DRY RUN] Would create StorageSystem"
+        else
+            # Create StorageSystem (ODF 4.18/4.19)
+            cat <<EOF | oc apply -f -
 apiVersion: odf.openshift.io/v1alpha1
 kind: StorageSystem
 metadata:
@@ -470,6 +558,15 @@ spec:
   name: ocs-storagecluster
   namespace: openshift-storage
 EOF
+        fi
+    else
+        log_info "StorageSystem CRD not found (ODF 4.20+), skipping StorageSystem creation"
+    fi
+
+    if [[ "$DRY_RUN" == "true" ]]; then
+        log_warn "[DRY RUN] Would create StorageCluster"
+        return 0
+    fi
 
     log_info "Creating StorageCluster (storage size: $ODF_STORAGE_SIZE)..."
 
@@ -508,9 +605,9 @@ spec:
         resources:
           requests:
             storage: $ODF_STORAGE_SIZE
-        storageClassName: gp2-csi
+        storageClassName: gp3-csi
         volumeMode: Block
-    name: ocs-deviceset-gp2-csi
+    name: ocs-deviceset-gp3-csi
     placement: {}
     preparePlacement: {}
     replica: 3
@@ -558,6 +655,94 @@ wait_for_storage_cluster() {
     oc get pods -n openshift-storage
 }
 
+wait_for_storagecluster_crd() {
+    local timeout=300  # 5 minutes
+    local interval=10
+    local elapsed=0
+
+    log_info "Waiting for StorageCluster CRD (ocs-operator sub-operator)..."
+
+    while [[ $elapsed -lt $timeout ]]; do
+        if oc get crd storageclusters.ocs.openshift.io &>/dev/null; then
+            log_success "StorageCluster CRD is available"
+            return 0
+        fi
+
+        log_info "  Waiting for CRD... (${elapsed}s)"
+        sleep $interval
+        elapsed=$((elapsed + interval))
+    done
+
+    log_error "Timeout waiting for StorageCluster CRD"
+    log_info "Current CSVs in openshift-storage:"
+    oc get csv -n openshift-storage 2>/dev/null || true
+    exit 1
+}
+
+create_mcg_storage_cluster() {
+    log_step "Creating MCG-Only StorageCluster (SNO)"
+
+    if oc get storagecluster -n openshift-storage 2>/dev/null | grep -q "ocs-storagecluster"; then
+        log_success "StorageCluster already exists"
+        oc get storagecluster -n openshift-storage
+        return 0
+    fi
+
+    if [[ "$DRY_RUN" == "true" ]]; then
+        log_warn "[DRY RUN] Would create MCG-only StorageCluster"
+        return 0
+    fi
+
+    wait_for_storagecluster_crd
+
+    log_info "Creating MCG-only StorageCluster (NooBaa S3 without Ceph)..."
+    log_info "Backing store: gp3-csi (AWS EBS)"
+
+    cat <<EOF | oc apply -f -
+apiVersion: ocs.openshift.io/v1
+kind: StorageCluster
+metadata:
+  name: ocs-storagecluster
+  namespace: openshift-storage
+spec:
+  multiCloudGateway:
+    reconcileStrategy: standalone
+    dbStorageClassName: gp3-csi
+EOF
+
+    log_success "MCG-only StorageCluster created"
+
+    wait_for_noobaa
+}
+
+wait_for_noobaa() {
+    local timeout=600  # 10 minutes
+    local interval=15
+    local elapsed=0
+
+    log_info "Waiting for NooBaa to be ready (timeout: ${timeout}s)..."
+
+    while [[ $elapsed -lt $timeout ]]; do
+        local phase
+        phase=$(oc get noobaa noobaa -n openshift-storage -o jsonpath='{.status.phase}' 2>/dev/null || echo "Pending")
+
+        if [[ "$phase" == "Ready" ]]; then
+            log_success "NooBaa is Ready"
+            oc get noobaa -n openshift-storage
+            return 0
+        fi
+
+        log_info "  NooBaa phase: $phase (${elapsed}s elapsed)"
+        sleep $interval
+        elapsed=$((elapsed + interval))
+    done
+
+    log_warn "Timeout waiting for NooBaa (may still be provisioning)"
+    log_info "Current status:"
+    oc get noobaa -n openshift-storage 2>/dev/null || true
+    oc get pods -n openshift-storage
+}
+
 validate_storage() {
     log_step "Validating Storage Configuration"
 
@@ -602,6 +787,147 @@ validate_storage() {
 }
 
 # =============================================================================
+# GPU Operators (NFD + NVIDIA GPU Operator)
+# =============================================================================
+
+install_gpu_operators() {
+    log_info "Checking for GPU nodes..."
+
+    local gpu_nodes
+    gpu_nodes=$(oc get nodes -l nvidia.com/gpu.present=true --no-headers 2>/dev/null | wc -l || echo 0)
+
+    if [[ "$gpu_nodes" -eq 0 ]]; then
+        # Also check for instance types that suggest GPU (g4dn, g5, p3, p4, p5)
+        gpu_nodes=$(oc get nodes -o json 2>/dev/null | python3 -c "
+import json, sys
+data = json.load(sys.stdin)
+count = 0
+for node in data.get('items', []):
+    itype = node.get('metadata', {}).get('labels', {}).get('node.kubernetes.io/instance-type', '')
+    if any(itype.startswith(p) for p in ['g4dn', 'g5', 'p3', 'p4', 'p5']):
+        count += 1
+print(count)
+" 2>/dev/null || echo 0)
+    fi
+
+    if [[ "$gpu_nodes" -eq 0 ]]; then
+        log_info "No GPU nodes detected — skipping NFD and GPU Operator installation"
+        return 0
+    fi
+
+    log_info "Detected $gpu_nodes GPU node(s)"
+
+    # Check if GPU Operator is already installed
+    if oc get csv -n openshift-operators 2>/dev/null | grep -q gpu-operator; then
+        log_success "GPU Operator already installed — skipping"
+        return 0
+    fi
+
+    # Step 1: Install NFD Operator (prerequisite for GPU Operator)
+    log_info "Installing Node Feature Discovery (NFD) Operator..."
+
+    if oc get csv -n openshift-nfd 2>/dev/null | grep -q nfd; then
+        log_info "NFD Operator already installed"
+    else
+        if [[ "$DRY_RUN" == "true" ]]; then
+            log_info "[DRY RUN] Would install NFD Operator"
+        else
+            oc create namespace openshift-nfd --dry-run=client -o yaml | oc apply -f -
+
+            cat <<EOF | oc apply -f -
+apiVersion: operators.coreos.com/v1
+kind: OperatorGroup
+metadata:
+  name: openshift-nfd
+  namespace: openshift-nfd
+spec:
+  targetNamespaces:
+    - openshift-nfd
+EOF
+
+            cat <<EOF | oc apply -f -
+apiVersion: operators.coreos.com/v1alpha1
+kind: Subscription
+metadata:
+  name: nfd
+  namespace: openshift-nfd
+spec:
+  channel: stable
+  name: nfd
+  source: redhat-operators
+  sourceNamespace: openshift-marketplace
+  installPlanApproval: Automatic
+EOF
+
+            log_info "Waiting for NFD Operator to be ready (up to 120s)..."
+            local elapsed=0
+            while [[ $elapsed -lt 120 ]]; do
+                if oc get csv -n openshift-nfd 2>/dev/null | grep -q Succeeded; then
+                    log_success "NFD Operator is ready"
+                    break
+                fi
+                sleep 10
+                elapsed=$((elapsed + 10))
+                log_info "  Waiting... ${elapsed}s"
+            done
+
+            if [[ $elapsed -ge 120 ]]; then
+                log_warn "NFD Operator did not reach Succeeded state in 120s — continuing anyway"
+            fi
+        fi
+    fi
+
+    # Step 2: Install NVIDIA GPU Operator
+    log_info "Installing NVIDIA GPU Operator..."
+
+    if [[ "$DRY_RUN" == "true" ]]; then
+        log_info "[DRY RUN] Would install NVIDIA GPU Operator"
+        return 0
+    fi
+
+    oc create namespace nvidia-gpu-operator --dry-run=client -o yaml | oc apply -f -
+
+    cat <<EOF | oc apply -f -
+apiVersion: operators.coreos.com/v1
+kind: OperatorGroup
+metadata:
+  name: nvidia-gpu-operator
+  namespace: nvidia-gpu-operator
+spec:
+  targetNamespaces:
+    - nvidia-gpu-operator
+EOF
+
+    cat <<EOF | oc apply -f -
+apiVersion: operators.coreos.com/v1alpha1
+kind: Subscription
+metadata:
+  name: gpu-operator-certified
+  namespace: nvidia-gpu-operator
+spec:
+  channel: v26.7
+  name: gpu-operator-certified
+  source: certified-operators
+  sourceNamespace: openshift-marketplace
+  installPlanApproval: Automatic
+EOF
+
+    log_info "Waiting for GPU Operator to be ready (up to 180s)..."
+    local elapsed=0
+    while [[ $elapsed -lt 180 ]]; do
+        if oc get csv -n nvidia-gpu-operator 2>/dev/null | grep -q Succeeded; then
+            log_success "NVIDIA GPU Operator is ready"
+            return 0
+        fi
+        sleep 10
+        elapsed=$((elapsed + 10))
+        log_info "  Waiting... ${elapsed}s"
+    done
+
+    log_warn "GPU Operator did not reach Succeeded state in 180s — check manually"
+}
+
+# =============================================================================
 # Summary
 # =============================================================================
 
@@ -613,6 +939,9 @@ print_summary() {
     echo "Cluster Details:"
     echo "  Name:      $CLUSTER_NAME"
     echo "  Platform:  $PLATFORM_TYPE"
+    if [[ "$IS_ROSA" == "true" ]]; then
+        echo "  Type:      ROSA (managed)"
+    fi
     echo "  API URL:   $API_URL"
     echo ""
 
@@ -627,9 +956,17 @@ print_summary() {
         echo "Storage Configuration:"
         if check_odf_installed; then
             echo "  ODF Status: Installed"
-            local sc_phase
-            sc_phase=$(oc get storagecluster ocs-storagecluster -n openshift-storage -o jsonpath='{.status.phase}' 2>/dev/null || echo "Unknown")
-            echo "  StorageCluster: $sc_phase"
+            if [[ "$MCG_ONLY" == "true" ]]; then
+                echo "  Mode: MCG-only (NooBaa S3, no Ceph)"
+                local noobaa_phase
+                noobaa_phase=$(oc get noobaa noobaa -n openshift-storage -o jsonpath='{.status.phase}' 2>/dev/null || echo "Unknown")
+                echo "  NooBaa: $noobaa_phase"
+            else
+                local sc_phase
+                sc_phase=$(oc get storagecluster ocs-storagecluster -n openshift-storage -o jsonpath='{.status.phase}' 2>/dev/null || echo "Unknown")
+                echo "  Mode: Full ODF (Ceph + NooBaa)"
+                echo "  StorageCluster: $sc_phase"
+            fi
         else
             echo "  ODF Status: Not Installed"
         fi
@@ -641,16 +978,25 @@ print_summary() {
     echo ""
 
     echo -e "${CYAN}Next Steps:${NC}"
-    echo "  1. Continue with platform deployment:"
-    echo "     make operator-deploy"
-    echo ""
-    echo "  2. Or run the full deployment workflow:"
-    echo "     ./scripts/install-prerequisites-rhel.sh  # If not done already"
-    echo "     source ~/.bashrc"
-    echo "     make token"
-    echo "     make build-ee"
-    echo "     make operator-deploy"
-    echo ""
+    if [[ "$IS_ROSA" == "true" ]]; then
+        echo "  1. (If needed) Add GPU machine pool:"
+        echo "     rosa create machinepool --cluster=<name> --name=gpu-workers --instance-type=g5.2xlarge --replicas=1"
+        echo ""
+        echo "  2. Continue with platform deployment:"
+        echo "     make operator-deploy"
+        echo ""
+    else
+        echo "  1. Continue with platform deployment:"
+        echo "     make operator-deploy"
+        echo ""
+        echo "  2. Or run the full deployment workflow:"
+        echo "     ./scripts/install-prerequisites-rhel.sh  # If not done already"
+        echo "     source ~/.bashrc"
+        echo "     make token"
+        echo "     make build-ee"
+        echo "     make operator-deploy"
+        echo ""
+    fi
 }
 
 # =============================================================================
@@ -680,10 +1026,21 @@ main() {
     # Install and configure ODF
     if [[ "$ENABLE_ODF" == "true" ]]; then
         install_odf_operator
-        create_storage_cluster
+        if [[ "$MCG_ONLY" == "true" ]]; then
+            create_mcg_storage_cluster
+        else
+            create_storage_cluster
+        fi
         validate_storage
     else
         log_info "Skipping ODF installation (--skip-odf specified)"
+    fi
+
+    # Install GPU operators if GPU nodes detected
+    if [[ "$SKIP_GPU" == "true" ]]; then
+        log_info "Skipping GPU Operator installation (--skip-gpu specified)"
+    else
+        install_gpu_operators
     fi
 
     # Print summary

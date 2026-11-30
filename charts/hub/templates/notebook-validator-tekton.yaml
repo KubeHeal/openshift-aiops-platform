@@ -1,7 +1,7 @@
 {{- if and .Values.notebooks .Values.notebooks.validation .Values.notebooks.validation.enabled }}
 {{- /* Resolve git URL with fallback chain */ -}}
-{{- $gitUrl := .Values.notebooks.validation.git.url | default .Values.git.repoURL | default .Values.global.git.repoURL | default .Values.global.repoURL | default "" }}
-{{- $gitRef := .Values.notebooks.validation.git.ref | default .Values.git.revision | default .Values.global.git.revision | default "main" }}
+{{- $gitUrl := .Values.notebooks.validation.git.url | default .Values.git.repoURL | default .Values.global.repoURL | default .Values.global.git.repoURL | default "" }}
+{{- $gitRef := .Values.notebooks.validation.git.ref | default .Values.git.revision | default .Values.global.targetRevision | default .Values.global.git.revision | default "main" }}
 ---
 # Notebook Validator Image Build
 # ==============================
@@ -72,7 +72,7 @@ metadata:
     argocd.argoproj.io/compare-options: "IncludeMutationWebhook=true"
     description: |
       Builds the notebook-validator image with all ML packages pre-installed.
-      Base: RHOAI pytorch:2025.1 (RHEL 9, enterprise supported)
+      Base: RHOAI pytorch:2025.2 (RHEL 9, enterprise supported)
       Adds: statsmodels, prophet, pyod, xgboost, lightgbm, seaborn, kserve
 spec:
   source:
@@ -81,8 +81,10 @@ spec:
       uri: {{ $gitUrl }}
       ref: {{ $gitRef }}
     contextDir: notebooks
+    {{- if .Values.gitea.enabled }}
     sourceSecret:
       name: git-credentials
+    {{- end }}
   strategy:
     type: Docker
     dockerStrategy:

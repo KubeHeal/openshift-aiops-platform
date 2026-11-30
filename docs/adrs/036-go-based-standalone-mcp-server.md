@@ -1,11 +1,25 @@
 # ADR-036: Go-Based Standalone MCP Server for OpenShift Cluster Health
 
+**Status:** ACCEPTED
+
 ## Status
-**ACCEPTED** - 2025-12-09
+accepted - 2025-12-09
 **IN PROGRESS** - Phase 1.4 completed (2025-12-10)
 **UPDATED** - 2026-01-07 (Integration with Go Coordination Engine per [ADR-038](038-go-coordination-engine-migration.md))
 
 ## Implementation Status
+**Status:** implemented
+**Verification Date:** 2026-03-05
+**Implementation Score:** 9.5/10
+**Verified On:** SNO + HA clusters
+**Evidence:**
+- **SNO**: mcp-server deployment (1/1), pods (1 Running), service (ClusterIP) ✅
+- **HA**: mcp-server deployment (1/1), pods (1 Running), service (ClusterIP) ✅
+- 12 MCP tools + 4 resources + 6 prompts operational
+- HTTP transport on port 8080 (ClusterIP service)
+- Integrated with coordination engine per ADR-038
+
+### Detailed Implementation Progress
 
 **Standalone Repository**: `/home/lab-user/openshift-cluster-health-mcp`
 **Current Phase**: 1.4 (list-pods tool) - ✅ COMPLETED
@@ -21,7 +35,7 @@
 **Deployment Status**:
 - ✅ Running on OpenShift 4.18.21
 - ✅ HTTP transport: `http://localhost:8080/mcp`
-- ✅ 2 MCP tools operational: `get-cluster-health`, `list-pods`
+- ✅ 12 MCP tools operational
 - ✅ Kubernetes RBAC configured with ClusterRole
 - ✅ Live tested with 10+ scenarios across 523 cluster pods
 

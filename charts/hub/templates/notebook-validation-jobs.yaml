@@ -68,19 +68,25 @@ spec:
         {{- if and .notebook.gpuRequired (and .resources.gpu .resources.gpu.enabled) }}
         nvidia.com/gpu: {{ .resources.gpu.count | default "1" | quote }}
         {{- end }}
-    # Use self-healing-workbench SA for Prometheus access and other cluster permissions
     serviceAccountName: self-healing-workbench
+    {{- if .notebook.gpuRequired }}
+    tolerations:
+    - key: nvidia.com/gpu
+      operator: Exists
+      effect: NoSchedule
+    nodeSelector:
+      nvidia.com/gpu.present: "true"
+    {{- end }}
     envFrom:
     - secretRef:
         name: model-storage-config
-    # Mount shared model storage for training output (PVC primary, S3 optional backup)
-    volumeMounts:
-    - name: model-storage
-      mountPath: /mnt/models
-    volumes:
-    - name: model-storage
-      persistentVolumeClaim:
-        claimName: model-storage-pvc
+    {{- if .notebook.env }}
+    env:
+    {{- range .notebook.env }}
+    - name: {{ .name }}
+      value: {{ .value | quote }}
+    {{- end }}
+    {{- end }}
   timeout: {{ .resources.timeout | default "15m" }}
   {{- if .notebook.modelValidation }}
   # v1.0.5: Model-aware validation (validates against deployed KServe models)
@@ -103,15 +109,6 @@ spec:
     {{- end }}
     timeout: {{ .notebook.modelValidation.timeout | default "5m" | quote }}
   {{- end }}
-  {{- if .notebook.validationConfig }}
-  # v1.0.5: Exit code validation (catches silent failures)
-  validationConfig:
-    level: {{ .notebook.validationConfig.level | default "production" | quote }}
-    strictMode: {{ .notebook.validationConfig.strictMode | default true }}
-    failOnStderr: {{ .notebook.validationConfig.failOnStderr | default false }}
-    detectSilentFailures: {{ .notebook.validationConfig.detectSilentFailures | default true }}
-    checkOutputTypes: {{ .notebook.validationConfig.checkOutputTypes | default true }}
-  {{- end }}
   {{- if .notebook.comparisonConfig }}
   # v1.0.5: Advanced comparison (handles ML metric variations)
   comparisonConfig:
@@ -123,13 +120,16 @@ spec:
 {{- end }}
 
 {{- if and .Values.notebooks .Values.notebooks.validation .Values.notebooks.validation.enabled }}
+{{- if lookup "apiextensions.k8s.io/v1" "CustomResourceDefinition" "" "notebookvalidationjobs.mlops.mlops.dev" }}
 {{- $root := . }}
 {{- $namespace := .Values.main.namespace | default "self-healing-platform" }}
 {{- /* Use git URL with fallback chain: git.repoURL -> global.git.repoURL -> notebooks.validation.git.url -> default */ -}}
-{{- $gitUrl := .Values.git.repoURL | default .Values.global.git.repoURL | default .Values.notebooks.validation.git.url | default "https://github.com/KubeHeal/openshift-aiops-platform.git" }}
-{{- $gitRef := .Values.git.revision | default .Values.global.git.revision | default .Values.notebooks.validation.git.ref | default "main" }}
+{{- $gitUrl := .Values.git.repoURL | default .Values.global.repoURL | default .Values.global.git.repoURL | default .Values.notebooks.validation.git.url | default "https://github.com/KubeHeal/openshift-aiops-platform.git" }}
+{{- $gitRef := .Values.git.revision | default .Values.global.targetRevision | default .Values.global.git.revision | default .Values.notebooks.validation.git.ref | default "main" }}
 {{- $enableSyncWaves := .Values.notebooks.validation.enableSyncWaves | default true }}
+{{- $topology := (.Values.cluster).topology | default "ha" }}
 
+{{- if .Values.notebooks.validation.waves }}
 {{- /* Wave 0: Setup & Platform Validation */ -}}
 {{- if and .Values.notebooks.validation.waves.wave0 .Values.notebooks.validation.waves.wave0.enabled }}
 {{- range $notebook := .Values.notebooks.validation.waves.wave0.notebooks }}
@@ -140,7 +140,7 @@ spec:
 {{- else if eq $tier "tier3" }}{{- $image = $root.Values.notebooks.validation.images.tier3 }}
 {{- else }}{{- $image = $root.Values.notebooks.validation.images.tier2 }}{{- end }}
 ---
-{{ include "notebook.validationJob" (dict "notebook" $notebook "namespace" $namespace "waveNum" "0" "gitRef" $gitRef "gitUrl" $gitUrl "enableSyncWaves" $enableSyncWaves "image" $image "resources" $resources) }}
+{{ include "notebook.validationJob" (dict "notebook" $notebook "namespace" $namespace "waveNum" "0" "gitRef" $gitRef "gitUrl" $gitUrl "enableSyncWaves" $enableSyncWaves "image" $image "resources" $resources "topology" $topology) }}
 {{- end }}
 {{- end }}
 
@@ -154,7 +154,7 @@ spec:
 {{- else if eq $tier "tier3" }}{{- $image = $root.Values.notebooks.validation.images.tier3 }}
 {{- else }}{{- $image = $root.Values.notebooks.validation.images.tier2 }}{{- end }}
 ---
-{{ include "notebook.validationJob" (dict "notebook" $notebook "namespace" $namespace "waveNum" "1" "gitRef" $gitRef "gitUrl" $gitUrl "enableSyncWaves" $enableSyncWaves "image" $image "resources" $resources) }}
+{{ include "notebook.validationJob" (dict "notebook" $notebook "namespace" $namespace "waveNum" "1" "gitRef" $gitRef "gitUrl" $gitUrl "enableSyncWaves" $enableSyncWaves "image" $image "resources" $resources "topology" $topology) }}
 {{- end }}
 {{- end }}
 
@@ -168,7 +168,7 @@ spec:
 {{- else if eq $tier "tier3" }}{{- $image = $root.Values.notebooks.validation.images.tier3 }}
 {{- else }}{{- $image = $root.Values.notebooks.validation.images.tier2 }}{{- end }}
 ---
-{{ include "notebook.validationJob" (dict "notebook" $notebook "namespace" $namespace "waveNum" "2" "gitRef" $gitRef "gitUrl" $gitUrl "enableSyncWaves" $enableSyncWaves "image" $image "resources" $resources) }}
+{{ include "notebook.validationJob" (dict "notebook" $notebook "namespace" $namespace "waveNum" "2" "gitRef" $gitRef "gitUrl" $gitUrl "enableSyncWaves" $enableSyncWaves "image" $image "resources" $resources "topology" $topology) }}
 {{- end }}
 {{- end }}
 
@@ -182,7 +182,7 @@ spec:
 {{- else if eq $tier "tier3" }}{{- $image = $root.Values.notebooks.validation.images.tier3 }}
 {{- else }}{{- $image = $root.Values.notebooks.validation.images.tier2 }}{{- end }}
 ---
-{{ include "notebook.validationJob" (dict "notebook" $notebook "namespace" $namespace "waveNum" "3" "gitRef" $gitRef "gitUrl" $gitUrl "enableSyncWaves" $enableSyncWaves "image" $image "resources" $resources) }}
+{{ include "notebook.validationJob" (dict "notebook" $notebook "namespace" $namespace "waveNum" "3" "gitRef" $gitRef "gitUrl" $gitUrl "enableSyncWaves" $enableSyncWaves "image" $image "resources" $resources "topology" $topology) }}
 {{- end }}
 {{- end }}
 
@@ -196,7 +196,7 @@ spec:
 {{- else if eq $tier "tier3" }}{{- $image = $root.Values.notebooks.validation.images.tier3 }}
 {{- else }}{{- $image = $root.Values.notebooks.validation.images.tier2 }}{{- end }}
 ---
-{{ include "notebook.validationJob" (dict "notebook" $notebook "namespace" $namespace "waveNum" "4" "gitRef" $gitRef "gitUrl" $gitUrl "enableSyncWaves" $enableSyncWaves "image" $image "resources" $resources) }}
+{{ include "notebook.validationJob" (dict "notebook" $notebook "namespace" $namespace "waveNum" "4" "gitRef" $gitRef "gitUrl" $gitUrl "enableSyncWaves" $enableSyncWaves "image" $image "resources" $resources "topology" $topology) }}
 {{- end }}
 {{- end }}
 
@@ -210,7 +210,7 @@ spec:
 {{- else if eq $tier "tier3" }}{{- $image = $root.Values.notebooks.validation.images.tier3 }}
 {{- else }}{{- $image = $root.Values.notebooks.validation.images.tier2 }}{{- end }}
 ---
-{{ include "notebook.validationJob" (dict "notebook" $notebook "namespace" $namespace "waveNum" "5" "gitRef" $gitRef "gitUrl" $gitUrl "enableSyncWaves" $enableSyncWaves "image" $image "resources" $resources) }}
+{{ include "notebook.validationJob" (dict "notebook" $notebook "namespace" $namespace "waveNum" "5" "gitRef" $gitRef "gitUrl" $gitUrl "enableSyncWaves" $enableSyncWaves "image" $image "resources" $resources "topology" $topology) }}
 {{- end }}
 {{- end }}
 
@@ -224,7 +224,7 @@ spec:
 {{- else if eq $tier "tier3" }}{{- $image = $root.Values.notebooks.validation.images.tier3 }}
 {{- else }}{{- $image = $root.Values.notebooks.validation.images.tier2 }}{{- end }}
 ---
-{{ include "notebook.validationJob" (dict "notebook" $notebook "namespace" $namespace "waveNum" "6" "gitRef" $gitRef "gitUrl" $gitUrl "enableSyncWaves" $enableSyncWaves "image" $image "resources" $resources) }}
+{{ include "notebook.validationJob" (dict "notebook" $notebook "namespace" $namespace "waveNum" "6" "gitRef" $gitRef "gitUrl" $gitUrl "enableSyncWaves" $enableSyncWaves "image" $image "resources" $resources "topology" $topology) }}
 {{- end }}
 {{- end }}
 
@@ -238,7 +238,7 @@ spec:
 {{- else if eq $tier "tier3" }}{{- $image = $root.Values.notebooks.validation.images.tier3 }}
 {{- else }}{{- $image = $root.Values.notebooks.validation.images.tier2 }}{{- end }}
 ---
-{{ include "notebook.validationJob" (dict "notebook" $notebook "namespace" $namespace "waveNum" "7" "gitRef" $gitRef "gitUrl" $gitUrl "enableSyncWaves" $enableSyncWaves "image" $image "resources" $resources) }}
+{{ include "notebook.validationJob" (dict "notebook" $notebook "namespace" $namespace "waveNum" "7" "gitRef" $gitRef "gitUrl" $gitUrl "enableSyncWaves" $enableSyncWaves "image" $image "resources" $resources "topology" $topology) }}
 {{- end }}
 {{- end }}
 
@@ -252,7 +252,7 @@ spec:
 {{- else if eq $tier "tier3" }}{{- $image = $root.Values.notebooks.validation.images.tier3 }}
 {{- else }}{{- $image = $root.Values.notebooks.validation.images.tier2 }}{{- end }}
 ---
-{{ include "notebook.validationJob" (dict "notebook" $notebook "namespace" $namespace "waveNum" "8" "gitRef" $gitRef "gitUrl" $gitUrl "enableSyncWaves" $enableSyncWaves "image" $image "resources" $resources) }}
+{{ include "notebook.validationJob" (dict "notebook" $notebook "namespace" $namespace "waveNum" "8" "gitRef" $gitRef "gitUrl" $gitUrl "enableSyncWaves" $enableSyncWaves "image" $image "resources" $resources "topology" $topology) }}
 {{- end }}
 {{- end }}
 
@@ -266,7 +266,7 @@ spec:
 {{- else if eq $tier "tier3" }}{{- $image = $root.Values.notebooks.validation.images.tier3 }}
 {{- else }}{{- $image = $root.Values.notebooks.validation.images.tier2 }}{{- end }}
 ---
-{{ include "notebook.validationJob" (dict "notebook" $notebook "namespace" $namespace "waveNum" "9" "gitRef" $gitRef "gitUrl" $gitUrl "enableSyncWaves" $enableSyncWaves "image" $image "resources" $resources) }}
+{{ include "notebook.validationJob" (dict "notebook" $notebook "namespace" $namespace "waveNum" "9" "gitRef" $gitRef "gitUrl" $gitUrl "enableSyncWaves" $enableSyncWaves "image" $image "resources" $resources "topology" $topology) }}
 {{- end }}
 {{- end }}
 
@@ -280,8 +280,10 @@ spec:
 {{- else if eq $tier "tier3" }}{{- $image = $root.Values.notebooks.validation.images.tier3 }}
 {{- else }}{{- $image = $root.Values.notebooks.validation.images.tier2 }}{{- end }}
 ---
-{{ include "notebook.validationJob" (dict "notebook" $notebook "namespace" $namespace "waveNum" "10" "gitRef" $gitRef "gitUrl" $gitUrl "enableSyncWaves" $enableSyncWaves "image" $image "resources" $resources) }}
+{{ include "notebook.validationJob" (dict "notebook" $notebook "namespace" $namespace "waveNum" "10" "gitRef" $gitRef "gitUrl" $gitUrl "enableSyncWaves" $enableSyncWaves "image" $image "resources" $resources "topology" $topology) }}
 {{- end }}
 {{- end }}
 
+{{- end }}{{/* end waves */}}
+{{- end }}{{/* end CRD lookup */}}
 {{- end }}

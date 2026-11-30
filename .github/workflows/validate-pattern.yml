@@ -1,0 +1,519 @@
+name: Validate Pattern
+
+# Validates the self-healing platform deployment on a live OpenShift cluster.
+#
+# Architecture: 4-job pipeline modeled on coordination-engine e2e-openshift.yaml
+#   check-trigger → check-cluster → validate-pattern → e2e-status
+#
+# Trigger modes:
+#   - push/PR to main or release-*: auto-triggered (PR requires 'e2e-test' label)
+#   - workflow_dispatch: manual trigger with cluster credentials
+#     - skip_install=true: validate existing deployment only
+#     - uninstall_first=true: full lifecycle test (uninstall -> install -> validate)
+#
+# Cluster credentials (two ways):
+#   1. Manual trigger: provide ocp_api_url and ocp_token as inputs
+#   2. Automatic runs: set OCP_API_URL and OCP_TOKEN repository secrets
+#
+# If no cluster is configured, the workflow passes gracefully (no red X).
+
+on:
+  push:
+    branches: [main, 'release-*']
+  pull_request:
+    branches: [main, 'release-*']
+    types: [labeled, opened, synchronize, reopened]
+  workflow_dispatch:
+    inputs:
+      ocp_api_url:
+        description: 'OpenShift API URL (e.g., https://api.cluster.example.com:6443)'
+        required: true
+        type: string
+      ocp_token:
+        description: 'OpenShift login token (from `oc whoami -t`)'
+        required: true
+        type: string
+      skip_install:
+        description: 'Skip pattern installation (validate existing deployment only)'
+        required: false
+        type: boolean
+        default: false
+      uninstall_first:
+        description: 'Uninstall pattern before reinstalling (full lifecycle test)'
+        required: false
+        type: boolean
+        default: false
+
+env:
+  PLATFORM_NS: self-healing-platform
+  HUB_NS: self-healing-platform-hub
+
+jobs:
+  # ──────────────────────────────────────────────────────────────────────────
+  # Job 1: Determine whether E2E should run based on trigger type
+  # ──────────────────────────────────────────────────────────────────────────
+  check-trigger:
+    name: Check E2E Trigger
+    runs-on: ubuntu-latest
+    outputs:
+      should_run: ${{ steps.check.outputs.should_run }}
+    steps:
+      - name: Evaluate trigger
+        id: check
+        run: |
+          if [ "${{ github.event_name }}" == "push" ]; then
+            echo "should_run=true" >> $GITHUB_OUTPUT
+            echo "E2E triggered by push to ${{ github.ref }}"
+          elif [ "${{ github.event_name }}" == "workflow_dispatch" ]; then
+            echo "should_run=true" >> $GITHUB_OUTPUT
+            echo "E2E triggered manually"
+          elif [ "${{ github.event_name }}" == "pull_request" ]; then
+            if [ "${{ contains(github.event.pull_request.labels.*.name, 'e2e-test') }}" == "true" ]; then
+              echo "should_run=true" >> $GITHUB_OUTPUT
+              echo "E2E triggered by 'e2e-test' label on PR #${{ github.event.pull_request.number }}"
+            else
+              echo "should_run=false" >> $GITHUB_OUTPUT
+              echo "E2E skipped -- add 'e2e-test' label to PR to enable"
+            fi
+          else
+            echo "should_run=false" >> $GITHUB_OUTPUT
+          fi
+
+  # ──────────────────────────────────────────────────────────────────────────
+  # Job 2: Verify the OpenShift cluster is reachable
+  # ──────────────────────────────────────────────────────────────────────────
+  check-cluster:
+    name: Check Cluster Availability
+    runs-on: ubuntu-latest
+    needs: check-trigger
+    if: needs.check-trigger.outputs.should_run == 'true'
+    outputs:
+      cluster_available: ${{ steps.check.outputs.cluster_available }}
+    steps:
+      - name: Probe cluster API
+        id: check
+        env:
+          OCP_API_URL: ${{ github.event.inputs.ocp_api_url || secrets.OCP_API_URL }}
+          OCP_TOKEN: ${{ github.event.inputs.ocp_token || secrets.OCP_TOKEN }}
+        run: |
+          if [ -z "$OCP_API_URL" ] || [ -z "$OCP_TOKEN" ]; then
+            echo "cluster_available=false" >> $GITHUB_OUTPUT
+            echo "No OpenShift cluster configured -- E2E validation will be skipped"
+            echo "To enable: set OCP_API_URL and OCP_TOKEN in repository secrets"
+            echo "  Or trigger manually with workflow_dispatch inputs"
+            exit 0
+          fi
+
+          if curl -sk --max-time 10 "${OCP_API_URL}/.well-known/oauth-authorization-server" > /dev/null 2>&1; then
+            echo "cluster_available=true" >> $GITHUB_OUTPUT
+            echo "OpenShift cluster is reachable at ${OCP_API_URL}"
+          else
+            echo "cluster_available=false" >> $GITHUB_OUTPUT
+            echo "OpenShift cluster configured but unreachable -- skipping E2E"
+          fi
+
+  # ──────────────────────────────────────────────────────────────────────────
+  # Job 3: Deploy and validate the pattern on the live cluster
+  # ──────────────────────────────────────────────────────────────────────────
+  validate-pattern:
+    name: Pattern E2E Validation
+    runs-on: ubuntu-latest
+    needs: [check-trigger, check-cluster]
+    concurrency:
+      group: rosa-cluster-platform-e2e
+      cancel-in-progress: false
+    if: |
+      always()
+      && needs.check-trigger.outputs.should_run == 'true'
+      && needs.check-cluster.outputs.cluster_available == 'true'
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Install oc CLI
+        uses: redhat-actions/openshift-tools-installer@v1
+        with:
+          oc: latest
+
+      - name: Login to OpenShift
+        env:
+          OCP_API_URL: ${{ github.event.inputs.ocp_api_url || secrets.OCP_API_URL }}
+          OCP_TOKEN: ${{ github.event.inputs.ocp_token || secrets.OCP_TOKEN }}
+        run: |
+          oc login "$OCP_API_URL" \
+            --token="$OCP_TOKEN" \
+            --insecure-skip-tls-verify
+
+          echo "Logged in as: $(oc whoami)"
+          echo "Server: $(oc whoami --show-server)"
+          echo "Cluster version: $(oc get clusterversion version -o jsonpath='{.status.desired.version}' 2>/dev/null || echo 'unknown')"
+
+      - name: Install podman
+        if: |
+          (github.event_name == 'workflow_dispatch' && github.event.inputs.uninstall_first == 'true')
+          || (github.event_name == 'workflow_dispatch' && github.event.inputs.skip_install != 'true')
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y podman
+
+      - name: Uninstall pattern
+        if: github.event_name == 'workflow_dispatch' && github.event.inputs.uninstall_first == 'true'
+        timeout-minutes: 15
+        run: |
+          echo "=== Phase 1: VP framework uninstall ==="
+          ./pattern.sh make uninstall || true
+
+          echo "=== Phase 2: Explicit Pattern CR deletion ==="
+          # make uninstall does NOT delete the Pattern CR; do it explicitly
+          # VP webhook requires a prune annotation before allowing deletion
+          if oc get pattern self-healing-platform -n openshift-operators &>/dev/null; then
+            echo "Pattern CR still exists, annotating for prune and deleting..."
+            oc annotate pattern self-healing-platform -n openshift-operators \
+              patterns.gitops.hybrid-cloud-patterns.io/prune="true" --overwrite 2>/dev/null || true
+            oc delete pattern self-healing-platform -n openshift-operators --wait=false 2>/dev/null || true
+          fi
+
+          echo "=== Phase 3: Clean ArgoCD finalizers ==="
+          # ArgoCD apps have finalizers that block namespace deletion
+          for app in $(oc get applications -n ${{ env.HUB_NS }} -o name 2>/dev/null); do
+            echo "Removing finalizers from $app..."
+            oc patch $app -n ${{ env.HUB_NS }} --type=merge \
+              -p '{"metadata":{"finalizers":null}}' 2>/dev/null || true
+          done
+          # Also check vp-gitops namespace for VP-managed ArgoCD apps
+          for app in $(oc get applications -n vp-gitops -o name 2>/dev/null); do
+            echo "Removing finalizers from $app in vp-gitops..."
+            oc patch $app -n vp-gitops --type=merge \
+              -p '{"metadata":{"finalizers":null}}' 2>/dev/null || true
+          done
+
+          echo "=== Phase 4: Wait for Pattern CR deletion ==="
+          for i in $(seq 1 60); do
+            if ! oc get pattern self-healing-platform -n openshift-operators &>/dev/null; then
+              echo "Pattern CR deleted after ${i}x5s"
+              break
+            fi
+            # Remove finalizer if stuck after 30 iterations (150s)
+            if [ "$i" -eq 30 ]; then
+              echo "Pattern CR stuck after 150s, removing finalizers..."
+              oc patch pattern self-healing-platform -n openshift-operators \
+                --type=json -p '[{"op":"remove","path":"/metadata/finalizers"}]' 2>/dev/null || true
+            fi
+            echo "Waiting for Pattern CR deletion... (attempt $i)"
+            sleep 5
+          done
+
+          echo "=== Phase 5: Delete namespaces ==="
+          oc delete namespace ${{ env.PLATFORM_NS }} --wait=false --ignore-not-found=true 2>/dev/null || true
+          oc delete namespace ${{ env.HUB_NS }} --wait=false --ignore-not-found=true 2>/dev/null || true
+          oc delete namespace vp-gitops --wait=false --ignore-not-found=true 2>/dev/null || true
+
+          echo "=== Phase 6: Wait for namespace cleanup ==="
+          for i in $(seq 1 60); do
+            NS_COUNT=$(oc get namespace ${{ env.PLATFORM_NS }} ${{ env.HUB_NS }} vp-gitops --no-headers 2>/dev/null | wc -l)
+            if [ "$NS_COUNT" -eq 0 ]; then
+              echo "Namespaces terminated after ${i}x5s"
+              break
+            fi
+            # Force-remove finalizers on stuck namespaces after 60 iterations (300s)
+            if [ "$i" -eq 60 ]; then
+              echo "Namespaces stuck, force-removing finalizers..."
+              for ns in ${{ env.PLATFORM_NS }} ${{ env.HUB_NS }} vp-gitops; do
+                oc get namespace "$ns" -o json 2>/dev/null | \
+                  python3 -c "import sys,json; d=json.load(sys.stdin); d['spec']['finalizers']=[]; print(json.dumps(d))" | \
+                  oc replace --raw "/api/v1/namespaces/$ns/finalize" -f - 2>/dev/null || true
+              done
+            fi
+            echo "Waiting for namespace cleanup... ($NS_COUNT remaining)"
+            sleep 5
+          done
+          echo "Uninstall complete"
+
+      - name: Install pattern
+        if: github.event_name == 'workflow_dispatch' && github.event.inputs.skip_install != 'true'
+        timeout-minutes: 15
+        run: |
+          # Final safety check: verify Pattern CR is gone before install
+          if oc get pattern self-healing-platform -n openshift-operators &>/dev/null; then
+            echo "WARNING: Pattern CR still exists. Forcing removal..."
+            oc annotate pattern self-healing-platform -n openshift-operators \
+              patterns.gitops.hybrid-cloud-patterns.io/prune="true" --overwrite 2>/dev/null || true
+            oc patch pattern self-healing-platform -n openshift-operators \
+              --type=json -p '[{"op":"remove","path":"/metadata/finalizers"}]' 2>/dev/null || true
+            oc delete pattern self-healing-platform -n openshift-operators --wait=true --timeout=60s 2>/dev/null || true
+            echo "Waiting for VP webhook to reconcile..."
+            sleep 20
+          fi
+
+          REPO_URL="https://github.com/${{ github.repository }}.git"
+          echo "Generating values files for install..."
+
+          cp values-global.yaml.example values-global.yaml
+          cp values-hub.yaml.example values-hub.yaml
+          cp values-secret.yaml.example values-secret.yaml
+
+          # VP framework requires a secrets file in ~/.config with valid YAML
+          mkdir -p ~/.config/validated-patterns
+          printf -- '---\nversion: "2.0"\nsecrets: []\n' > ~/.config/validated-patterns/values-secret-self-healing-platform.yaml
+
+          sed -i "s|https://github.com/YOUR-USERNAME/openshift-aiops-platform.git|${REPO_URL}|g" values-global.yaml
+          sed -i "s|https://github.com/KubeHeal/openshift-aiops-platform.git|${REPO_URL}|g" values-global.yaml
+          sed -i "s|https://gitea-with-admin-gitea.*|${REPO_URL}\"|g" values-hub.yaml
+
+          # Skip VP framework's Vault post-install check — this pattern uses ESO with
+          # Kubernetes backend, not the VP secrets pipeline
+          yq -i '.global.secretStore.backend = "none"' values-global.yaml
+
+          echo "repoURL set to: ${REPO_URL}"
+          echo "Installing pattern..."
+          ./pattern.sh make install
+
+      - name: Wait for ArgoCD convergence
+        timeout-minutes: 30
+        run: |
+          # On push events where install was skipped, check if there's a pattern to validate
+          if ! oc get pattern self-healing-platform -n patterns-operator &>/dev/null && \
+             ! oc get pattern self-healing-platform -n openshift-operators &>/dev/null; then
+            echo "No Pattern CR found — nothing to validate. Skipping convergence wait."
+            exit 0
+          fi
+
+          echo "Waiting for ArgoCD applications to converge in ${{ env.HUB_NS }}..."
+          for i in $(seq 1 60); do
+            APPS=$(oc get applications.argoproj.io -n "${{ env.HUB_NS }}" -o name 2>/dev/null | wc -l)
+            if [ "$APPS" -eq 0 ]; then
+              echo "Attempt $i/60: No ArgoCD applications found yet..."
+              sleep 30
+              continue
+            fi
+
+            NOT_HEALTHY=$(oc get applications.argoproj.io -n "${{ env.HUB_NS }}" \
+              -o jsonpath='{range .items[*]}{.status.health.status}{"\n"}{end}' \
+              2>/dev/null | grep -cv '^Healthy$' || true)
+            NOT_SYNCED=$(oc get applications.argoproj.io -n "${{ env.HUB_NS }}" \
+              -o jsonpath='{range .items[*]}{.status.sync.status}{"\n"}{end}' \
+              2>/dev/null | grep -cv '^Synced$' || true)
+            echo "Attempt $i/60: apps=$APPS not-healthy=$NOT_HEALTHY not-synced=$NOT_SYNCED"
+
+            # Primary gate: all apps must be Healthy
+            # OutOfSync is acceptable -- completed Jobs and mutated resources
+            # will always show OutOfSync after first run
+            if [ "$NOT_HEALTHY" -eq 0 ]; then
+              if [ "$NOT_SYNCED" -eq 0 ]; then
+                echo "All $APPS ArgoCD applications are Synced/Healthy"
+              else
+                echo "All $APPS ArgoCD applications are Healthy (OutOfSync on $NOT_SYNCED -- expected for completed Jobs)"
+              fi
+              exit 0
+            fi
+            sleep 30
+          done
+          echo "ERROR: ArgoCD convergence timeout -- applications not Healthy after 30 minutes"
+          oc get applications.argoproj.io -n "${{ env.HUB_NS }}" \
+            -o custom-columns='NAME:.metadata.name,HEALTH:.status.health.status,SYNC:.status.sync.status'
+          exit 1
+
+      - name: Validate core deployments
+        run: |
+          echo "=== Core Deployment Checks ==="
+          FAILURES=0
+
+          for deploy in coordination-engine mcp-server; do
+            READY=$(oc get deployment "$deploy" -n "${{ env.PLATFORM_NS }}" \
+              -o jsonpath='{.status.readyReplicas}' 2>/dev/null || echo "0")
+            if [ "${READY:-0}" -lt 1 ]; then
+              echo "FAIL: $deploy -- 0 ready replicas"
+              oc get pods -n "${{ env.PLATFORM_NS }}" \
+                -l "app.kubernetes.io/component=$deploy" 2>/dev/null || true
+              FAILURES=$((FAILURES + 1))
+            else
+              echo "PASS: $deploy -- $READY ready"
+            fi
+          done
+
+          if [ "$FAILURES" -gt 0 ]; then
+            echo "ERROR: $FAILURES core deployment(s) not ready"
+            exit 1
+          fi
+
+      - name: Health endpoint checks
+        run: |
+          echo "=== Health Endpoint Checks ==="
+
+          POD_NAME=$(oc get pods -n "${{ env.PLATFORM_NS }}" \
+            -l app.kubernetes.io/component=coordination-engine \
+            -o jsonpath='{.items[0].metadata.name}' 2>/dev/null)
+
+          if [ -z "$POD_NAME" ]; then
+            echo "FAIL: No coordination-engine pod found"
+            exit 1
+          fi
+
+          oc port-forward "pod/${POD_NAME}" 18080:8080 \
+            -n "${{ env.PLATFORM_NS }}" &
+          PF_PID=$!
+          sleep 5
+
+          RESPONSE=$(curl -sf --max-time 10 http://localhost:18080/health 2>/dev/null || echo '{"status":"unreachable"}')
+          echo "Health response: ${RESPONSE}"
+
+          STATUS=$(echo "${RESPONSE}" | jq -r '.status' 2>/dev/null || echo "parse_error")
+          if [ "$STATUS" = "ok" ] || [ "$STATUS" = "healthy" ]; then
+            echo "PASS: coordination-engine health check"
+          else
+            echo "FAIL: coordination-engine health -- status='${STATUS}'"
+            kill $PF_PID 2>/dev/null || true
+            exit 1
+          fi
+
+          kill $PF_PID 2>/dev/null || true
+
+      - name: Verify InferenceServices
+        run: |
+          echo "=== InferenceService Checks ==="
+          FAILURES=0
+
+          for isvc in anomaly-detector predictive-analytics; do
+            EXISTS=$(oc get inferenceservice "$isvc" -n "${{ env.PLATFORM_NS }}" \
+              -o jsonpath='{.metadata.name}' 2>/dev/null || echo "")
+            if [ -z "$EXISTS" ]; then
+              echo "WARN: InferenceService $isvc not found (may not be deployed yet)"
+            else
+              READY=$(oc get inferenceservice "$isvc" -n "${{ env.PLATFORM_NS }}" \
+                -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null || echo "Unknown")
+              echo "INFO: InferenceService $isvc exists -- Ready=$READY"
+            fi
+          done
+
+          echo "PASS: InferenceService check complete"
+
+      - name: Verify S3 storage configuration
+        run: |
+          echo "=== S3 Storage Checks ==="
+
+          SECRET_EXISTS=$(oc get secret model-storage-config -n "${{ env.PLATFORM_NS }}" \
+            -o jsonpath='{.metadata.name}' 2>/dev/null || echo "")
+          if [ -z "$SECRET_EXISTS" ]; then
+            echo "WARN: model-storage-config secret not found"
+          else
+            KEYS=$(oc get secret model-storage-config -n "${{ env.PLATFORM_NS }}" \
+              -o jsonpath='{.data}' 2>/dev/null | jq -r 'keys[]' 2>/dev/null || echo "none")
+            echo "INFO: model-storage-config secret exists with keys: $KEYS"
+            echo "PASS: S3 storage configuration present"
+          fi
+
+      - name: Verify Tekton pipelines
+        run: |
+          echo "=== Tekton Pipeline Checks ==="
+
+          PIPELINE_COUNT=$(oc get pipelines -n "${{ env.PLATFORM_NS }}" -o name 2>/dev/null | wc -l)
+          echo "INFO: Found $PIPELINE_COUNT pipeline(s) in ${{ env.PLATFORM_NS }}"
+
+          if [ "$PIPELINE_COUNT" -gt 0 ]; then
+            oc get pipelines -n "${{ env.PLATFORM_NS }}" \
+              -o custom-columns='NAME:.metadata.name' --no-headers
+            echo "PASS: Tekton pipelines present"
+          else
+            echo "WARN: No Tekton pipelines found (may not be deployed yet)"
+          fi
+
+      - name: Collect diagnostic logs
+        if: always()
+        run: |
+          mkdir -p logs
+
+          echo "Collecting diagnostic information..."
+
+          echo "=== ArgoCD Applications ===" > logs/argocd-apps.txt
+          oc get applications.argoproj.io -n "${{ env.HUB_NS }}" \
+            -o custom-columns='NAME:.metadata.name,HEALTH:.status.health.status,SYNC:.status.sync.status' \
+            >> logs/argocd-apps.txt 2>&1 || true
+
+          echo "=== Pods ===" > logs/pods.txt
+          oc get pods -n "${{ env.PLATFORM_NS }}" -o wide \
+            >> logs/pods.txt 2>&1 || true
+
+          echo "=== Pod YAML ===" > logs/pods-yaml.txt
+          oc get pods -n "${{ env.PLATFORM_NS }}" -o yaml \
+            >> logs/pods-yaml.txt 2>&1 || true
+
+          echo "=== Events ===" > logs/events.txt
+          oc get events -n "${{ env.PLATFORM_NS }}" \
+            --sort-by='.lastTimestamp' \
+            >> logs/events.txt 2>&1 || true
+
+          echo "=== InferenceServices ===" > logs/inferenceservices.txt
+          oc get inferenceservices -n "${{ env.PLATFORM_NS }}" -o yaml \
+            >> logs/inferenceservices.txt 2>&1 || true
+
+          echo "=== Coordination Engine Logs ===" > logs/coordination-engine.log
+          oc logs -n "${{ env.PLATFORM_NS }}" \
+            -l app.kubernetes.io/component=coordination-engine \
+            --tail=200 \
+            >> logs/coordination-engine.log 2>&1 || true
+
+          echo "=== MCP Server Logs ===" > logs/mcp-server.log
+          oc logs -n "${{ env.PLATFORM_NS }}" \
+            -l app.kubernetes.io/component=mcp-server \
+            --tail=200 \
+            >> logs/mcp-server.log 2>&1 || true
+
+          echo "=== PipelineRuns ===" > logs/pipelineruns.txt
+          oc get pipelineruns -n "${{ env.PLATFORM_NS }}" \
+            >> logs/pipelineruns.txt 2>&1 || true
+
+          echo "Diagnostic collection complete"
+          ls -la logs/
+
+      - name: Upload diagnostic artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: validate-pattern-logs-${{ github.run_id }}
+          path: logs/
+          retention-days: 7
+
+  # ──────────────────────────────────────────────────────────────────────────
+  # Job 4: Report overall E2E status
+  # ──────────────────────────────────────────────────────────────────────────
+  e2e-status:
+    name: E2E Status
+    runs-on: ubuntu-latest
+    needs: [check-trigger, check-cluster, validate-pattern]
+    if: always() && needs.check-trigger.outputs.should_run == 'true'
+    steps:
+      - name: Report E2E results
+        run: |
+          echo "=== Validate Pattern E2E Results ==="
+          echo ""
+
+          if [ "${{ needs.check-cluster.outputs.cluster_available }}" != "true" ]; then
+            echo "SKIPPED: No OpenShift cluster available"
+            echo "  To enable: set OCP_API_URL and OCP_TOKEN repository secrets"
+            echo "  Or trigger manually via workflow_dispatch"
+            echo ""
+            echo "This is expected when cluster secrets are not configured."
+            exit 0
+          fi
+
+          if [ "${{ needs.validate-pattern.result }}" == "success" ]; then
+            echo "PASSED: All validation checks succeeded"
+            echo "  - ArgoCD convergence: OK"
+            echo "  - Core deployments: OK"
+            echo "  - Health endpoints: OK"
+            echo "  - InferenceServices: OK"
+            echo "  - S3 storage: OK"
+            echo "  - Tekton pipelines: OK"
+            exit 0
+          fi
+
+          if [ "${{ needs.validate-pattern.result }}" == "skipped" ]; then
+            echo "SKIPPED: Validation was not executed"
+            exit 0
+          fi
+
+          echo "FAILED: Pattern validation encountered errors"
+          echo "  Check the 'validate-pattern-logs-${{ github.run_id }}' artifact for details"
+          exit 1

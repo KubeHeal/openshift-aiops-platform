@@ -2,6 +2,22 @@
 # Hub Cluster Configuration
 # Generated: 2025-10-16
 
+# Cluster topology configuration (auto-detected by Makefile)
+# For SNO deployments, change topology to "sno" and update the following:
+#   - storage.modelStorage.storageClass: "gp3-csi"  (no ODF/CephFS on SNO)
+# MCG-only ODF provides NooBaa S3 on SNO (objectStore.enabled stays true)
+# Verify with: make show-cluster-info
+cluster:
+  topology: "ha"  # "ha" = HighlyAvailable multi-node, "sno" = Single Node OpenShift
+  version: "4.22"       # OpenShift version - auto-detected
+
+# global.clusterDomain is auto-populated by the Validated Patterns operator
+# with the OpenShift baseDomain (e.g. "ocp.example.com").
+# Override only if auto-detection fails:
+#   oc get dns cluster -o jsonpath='{.spec.baseDomain}'
+# global:
+#   clusterDomain: "ocp.example.com"
+
 # Main cluster group configuration
 main:
   # Cluster group name
@@ -43,9 +59,9 @@ clusterGroup:
   name: hub
   isHubCluster: true
 
-  # Namespaces to create
+  # Namespaces to create (dictionary format: namespace name as key)
   namespaces:
-    - name: self-healing-platform
+    self-healing-platform:
       labels:
         openshift.io/cluster-monitoring: "true"
       annotations:
@@ -143,7 +159,9 @@ applications:
     coordination-engine:
       enabled: true
       replicas: 1
-      image: coordination-engine:latest
+      # Image auto-derived from cluster.version (e.g. quay.io/takinosh/openshift-coordination-engine:4.20-latest)
+      # Override with explicit tag if needed: quay.io/takinosh/openshift-coordination-engine:v1.0.0
+      image: quay.io/takinosh/openshift-coordination-engine  # Tag auto-set by cluster version
 
     # Model Serving (KServe)
     model-serving:
@@ -159,7 +177,8 @@ applications:
       enabled: true
       workbench:
         name: self-healing-workbench
-        image: jupyter-minimal-notebook:latest
+        # Use official OpenDataHub workbench image with pinned tag
+        image: quay.io/opendatahub/workbench-images:jupyter-datascience-c9s-py311_2023c_latest
 
     # Monitoring
     monitoring:
@@ -223,6 +242,13 @@ secrets:
   # Secret backend: vault, sealed-secrets, or external-secrets
   backend: external-secrets
 
+# RBAC configuration
+# crossNamespaceEnabled: true allows ArgoCD to manage Role/RoleBinding in
+# openshift-storage (NooBaa RBAC) and other cluster-managed namespaces.
+# Requires ArgoCD controller to have cluster-admin (set up by operator-deploy-prereqs).
+rbac:
+  crossNamespaceEnabled: true
+
   # Vault configuration
   vault:
     # Vault server address (will be set during deployment)
@@ -247,7 +273,9 @@ modelServing:
 
   # sklearn runtime configuration
   sklearn:
-    image: kserve/sklearnserver:latest
+    # Custom sklearn server with XGBoost support (built via BuildConfig from local source)
+    # Tag matches cluster's internal image registry format
+    image: image-registry.openshift-image-registry.svc:5000/self-healing-platform/sklearn-xgboost-server:latest
     resources:
       requests:
         memory: "256Mi"
@@ -258,7 +286,8 @@ modelServing:
 
   # tensorflow runtime configuration
   tensorflow:
-    image: kserve/tfserving:latest
+    # KServe TensorFlow Serving with pinned version (matches RHOAI 2.22.2 / KServe 1.36.1)
+    image: kserve/tfserving:v0.13.0
     resources:
       requests:
         memory: "512Mi"
@@ -347,12 +376,38 @@ storage:
   # Model Storage PVC (shared between notebooks and KServe)
   modelStorage:
     size: "10Gi"
-    storageClass: "ocs-storagecluster-cephfs"  # RWX required for notebook + inference pods
+    storageClass: "ocs-storagecluster-cephfs"  # HA: RWX; SNO: change to "gp3-csi"
 
-# Object Store configuration - enable now that ODF/NooBaa is available
+  # Model Artifacts PVC (shared model artifacts storage)
+  # HA clusters: ocs-storagecluster-cephfs (RWX) for multi-pod access
+  # SNO clusters: gp3-csi (RWO, no CephFS available)
+  modelArtifacts:
+    size: "50Gi"
+    storageClass: "ocs-storagecluster-cephfs"  # HA: RWX; SNO: change to "gp3-csi"
+
+# Object Store configuration
+# ROSA / AWS clusters (default): native AWS S3 (no ODF dependency)
+# Baremetal / non-AWS: ODF NooBaa S3 (set backend: "noobaa")
+# SNO clusters: MCG-only ODF NooBaa S3 (set backend: "noobaa")
+#
+# For ROSA with native AWS S3:
+#   objectStore.backend: "aws-s3"
+#   objectStore.aws.region: "us-east-1"
+#   objectStore.aws.bucketName: "your-bucket-name"
+#   objectStore.aws.irsaRoleArn: "arn:aws:iam::ACCOUNT_ID:role/AIOpsS3Role"  # Optional IRSA
+#
+# For ODF/NooBaa (baremetal, air-gapped, non-AWS):
+#   objectStore.backend: "noobaa"
+#   objectStore.endpoint: "https://s3.openshift-storage.svc:443"
 objectStore:
-  enabled: true  # Re-enabled with KServe storage-config fix
-  endpoint: "https://s3.openshift-storage.svc:443"
+  enabled: true
+  backend: "aws-s3"  # "aws-s3" (default for ROSA/AWS) or "noobaa" (for baremetal/ODF)
+  aws:
+    region: "us-east-1"
+    bucketName: ""  # Set to your S3 bucket name
+    irsaRoleArn: ""  # Optional: IAM Role ARN for IRSA
+    endpoint: ""  # Leave empty for default AWS S3 endpoint
+  endpoint: "https://s3.openshift-storage.svc:443"  # Only used when backend: "noobaa"
   region: "us-east-1"
   sslVerify: false
   buckets:
@@ -369,7 +424,7 @@ notebooks:
 
     # Git repository configuration
     git:
-      url: "https://gitea-with-admin-gitea.apps.cluster-fn2qb.fn2qb.sandbox1343.opentlc.com/opentlc-mgr/openshift-aiops-platform.git"
+      url: ""  # Falls back to values-global.yaml git.repoURL via template chain
       ref: "main"
       # GitHub PAT secret (must be created before deployment)
       # See: /tmp/github-pat-quick-start.md or docs/NOTEBOOK-VALIDATION-ARGOCD.md
@@ -382,9 +437,9 @@ notebooks:
 
     # Tier-specific images (optional overrides)
     tierImages:
-      tier1: "image-registry.openshift-image-registry.svc:5000/redhat-ods-applications/s2i-minimal-notebook:2025.1"  # Fast startup
-      tier2: "image-registry.openshift-image-registry.svc:5000/redhat-ods-applications/pytorch:2025.1"  # ML workloads
-      tier3: "image-registry.openshift-image-registry.svc:5000/redhat-ods-applications/pytorch:2025.1"  # GPU-enabled
+      tier1: "image-registry.openshift-image-registry.svc:5000/redhat-ods-applications/s2i-minimal-notebook:2025.2"  # Fast startup
+      tier2: "image-registry.openshift-image-registry.svc:5000/redhat-ods-applications/pytorch:2025.2"  # ML workloads
+      tier3: "image-registry.openshift-image-registry.svc:5000/redhat-ods-applications/pytorch:2025.2"  # GPU-enabled
 
     # Fallback to public image (only if RHOAI images unavailable)
     fallbackImage: "quay.io/jupyter/scipy-notebook:latest"
@@ -393,7 +448,7 @@ notebooks:
     # Adds: papermill, nbformat, nbconvert, oc CLI, kubectl
     buildConfig:
       enabled: true  # HYBRID: RHOAI base + validation tools
-      baseImage: "image-registry.openshift-image-registry.svc:5000/redhat-ods-applications/pytorch:2025.1"
+      baseImage: "image-registry.openshift-image-registry.svc:5000/redhat-ods-applications/pytorch:2025.2"
       noCache: false
       imageChangeTrigger: true
       pullSecret: ""
@@ -459,7 +514,7 @@ notebooks:
       count: "1"
 
     # Operator configuration
-    operatorImage: "quay.io/takinosh/jupyter-notebook-validator-operator:release-4.18-bdc4fc0"
+    operatorImage: "quay.io/takinosh/jupyter-notebook-validator-operator:release-4.22-f655671"
     operatorResources:
       requests:
         memory: "128Mi"
