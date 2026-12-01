@@ -1,0 +1,1 @@
+../../../../scripts/sync-operator-chart.sh

@@ -1,0 +1,1 @@
+../../../../scripts/run-adr-validation.sh

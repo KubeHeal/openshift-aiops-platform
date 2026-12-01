@@ -1,0 +1,1 @@
+../../../../scripts/validate-topology-match.sh

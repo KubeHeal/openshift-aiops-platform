@@ -1,0 +1,1 @@
+../../../../scripts/trigger-model-training.sh

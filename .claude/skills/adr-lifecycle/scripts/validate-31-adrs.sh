@@ -1,0 +1,1 @@
+../../../../scripts/validate-31-adrs.sh

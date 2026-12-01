@@ -1,0 +1,1 @@
+../../../../scripts/detect-ocp-version.sh
